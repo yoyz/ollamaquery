@@ -156,7 +156,7 @@ folded. Tab completion on `/resume ` offers every saved slug and id. The newest
 | `git_inspect`              | Read-only git inspection: `status`, `diff`, `diff_staged`, `diff_head`, `log` (any ref, path-scoped, renames followed), `show`, `blame -L` (fixed argv, no shell) |
 | `path_policy`              | Read-only: the session path map (allowed / needs confirmation / forbidden), or the verdict for one path — no filesystem access, no prompt |
 
-Subcommands: `/agentic on|off|full`, `preset [read|exec|work|trusted]`, `plan [on|off|run]`, `sandbox [host|container|bwrap|status|net shared|none|reset]`, `policy`, `tools [<list>|+n|-n|none|reset]`, `auto`, `verbose`, `thinking`, `trace`, `log`, `lazytool`, `acl`, `scratch [path|list|clear]`, `files [list|reset]`, `iterations <N>`, `timeout <N>`, `logretention <days>`, `status`.
+Subcommands: `/agentic on|off|full`, `preset [read|scratch|exec|work|trusted]`, `plan [on|off|run]`, `sandbox [host|container|bwrap|status|net shared|none|reset]`, `policy`, `tools [<list>|+n|-n|none|reset]`, `auto`, `verbose`, `thinking`, `trace`, `log`, `lazytool`, `acl`, `scratch [path|list|clear|keep on|off]`, `files [list|reset]`, `iterations <N>`, `timeout <N>`, `logretention <days>`, `status`.
 
 The model is steered to use the **dedicated file tools** (`read_file`, `write_file`,
 `edit_file`, `grep`, `glob`, `list_directory`) instead of shell equivalents (`cat`,
@@ -179,13 +179,16 @@ confines every path to the current working directory — requests outside it (e.
 `read_file /home/...`) are refused outright, never prompted. `/agentic plan run`
 is the deeper tier: it re-adds `run_command`, which always asks for confirmation
 (bypass-immune), for shell-only inspection. In both tiers the model can only
-query, never modify.
+query, never modify. `/agentic preset scratch` is the adjacent stance: the same
+CWD-confined reads and inspection tools, plus `write_file`/`edit_file` whose
+only writable root is the session scratch directory — useful for drafts, test
+fixtures and generated artifacts without touching the project.
 
 Safety features: destructive tool confirmation, path ACL (see below), shell approval gate, bounded command output (2 MB per stream, then the process group is stopped), step timeout (default 300s), stuck detection, same-tool-loop abort (after 10 consecutive identical calls), and a rootless bwrap sandbox (default for agentic) or a container sandbox (podman/docker).
 
 #### Presets — the stance, not just a toggle
 
-An agentic session has four presets. A preset is a **quadruplet**: the intent put
+An agentic session has five presets. A preset is a **quadruplet**: the intent put
 in the prompt, the tool surface, the approval rule, and the sandbox mount policy.
 The same resolver drives all four, so the prompt, the native `tools` schema, the
 backstop and the `Executor` cannot disagree.
@@ -193,12 +196,14 @@ backstop and the `Executor` cannot disagree.
 | Preset                       | Surface                                                                                      | Sandbox                               | Promise                                                   |
 | ---------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------- | --------------------------------------------------------- |
 | **`read`** (alias `plan`)    | inspection tools only, no shell                                                              | none                                  | no write, no code                                         |
+| **`scratch`**                | inspection tools + `write_file`/`edit_file`, no shell                                        | none                                  | project read-only; writes only under the session scratch  |
 | **`exec`**                   | read + `run_command`/`run_python`, **no** write tools, no `fetch_url`, no cluster tool        | bwrap, project **ro**, net **none**   | runs commands, cannot modify the project                  |
 | **`work`** (default)         | every tool                                                                                   | bwrap, project **rw**, net **shared** | project writable; host binaries/config mounted **ro** (the real `$HOME` is not) |
 | **`trusted`** (alias `full`) | every tool                                                                                   | **host**, auto-confirm                | everything allowed, only the hard denies                  |
 
 ```text
 /agentic preset                 # list the presets and the active one
+/agentic preset scratch         # plan + write_file/edit_file under the session scratch only
 /agentic preset exec            # read + run, project read-only, no network
 /agentic preset show            # the active quadruplet + the effective tool surface
 /agentic preset work            # the daily stance (first `/agentic on` selects it)
@@ -292,13 +297,18 @@ File tools (`read_file`, `write_file`, `edit_file`, `list_directory`) and
   `0700`) as the one writable place outside the project, so the model has a
   definite answer to "where do I put this build output / test binary?" instead
   of probing the filesystem until something is refused. It is removed at exit
-  (only the leaf: the parent stays), `OLLAMAQUERY_KEEP_SCRATCH=1` keeps it, and
-  `write_file`/`edit_file` there need no destructive-tool confirmation. The rest
-  of `/tmp` is denied — it is world-writable and shared with every other process,
-  so it cannot be bounded or cleaned up — and a denial names the scratch dir as
-  the redirect. `/agentic scratch` prints the path, `list` shows its contents,
-  `clear` empties it. The container sandbox mounts it at the same absolute path
-  (a running container that cannot be re-mounted gets a one-time warning).
+  (only the leaf: the parent stays) unless kept: `/agentic scratch keep on`
+  keeps it at exit (also the sandbox HOME; a kept leaf is marked and no later
+  session sweeps it — delete it yourself when done), `off` removes it, `reset`
+  hands the decision back to `OLLAMAQUERY_KEEP_SCRATCH=1`. `write_file`/`edit_file`
+  there need no destructive-tool confirmation, and the `scratch` preset makes
+  this directory its only writable root. The rest of `/tmp` is denied — it is
+  world-writable and shared with every other process, so it cannot be bounded or
+  cleaned up — and a denial names the scratch dir as the redirect.
+  `/agentic scratch` prints the path and the exit policy, `list` shows its
+  contents, `clear` empties it. The container sandbox mounts it at the same
+  absolute path (a running container that cannot be re-mounted gets a one-time
+  warning).
 
 - `ask` prompts per access and is never auto-approved (bypass-immune to
   `/agentic auto`); non-TTY runs deny and log it.
@@ -351,7 +361,7 @@ Inspect and influence the policy with `/agentic acl`:
 /agentic acl ask /sys read      # restore prompting for /sys
 /agentic acl remove /etc        # drop session rules for a path
 /agentic acl reset              # restore defaults
-/agentic scratch                # this session's writable temp dir (list|clear)
+/agentic scratch                # this session's writable temp dir (list|clear|keep on|off)
 /agentic files                  # paths + commands the tools touched this session
 /agentic files reset            # clear that inventory
 ```

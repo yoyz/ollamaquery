@@ -1793,6 +1793,10 @@ class TestBuildPrompt(unittest.TestCase):
         # decide what the shell can do.
         self.loop.executor.mode = "bwrap"
         self.assertTrue(self.loop.run_build_prompt("localhost").startswith("[agentic:box] "))
+        # `none` is a shell-less preset (read/scratch): no tool subprocess
+        # exists, so there is no sandbox boundary to advertise.
+        self.loop.executor.mode = "none"
+        self.assertTrue(self.loop.run_build_prompt("localhost").startswith("[agentic] "))
 
 
 # ============================================================================

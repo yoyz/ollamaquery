@@ -2242,6 +2242,37 @@ class TestBwrapSandboxConfig(unittest.TestCase):
             q._BWRAP_HOME_ERROR[:] = saved_error
             shutil.rmtree(sandbox_dir, ignore_errors=True)
 
+    def test_kept_home_is_marked_and_survives_the_dead_pid_sweep(self):
+        """`/agentic scratch keep on` must also make the sandbox HOME survive.
+
+        The leaf's owner PID is gone by the time the next session sweeps, so
+        without the marker the kept directory would be deleted on startup.
+        """
+        saved_cache = list(q._BWRAP_HOME_CACHE)
+        saved_dir = q.BWRAP_SANDBOX_DIR
+        saved_keep = q._scratch_keep_override[0]
+        sandbox_dir = tempfile.mkdtemp(prefix="bwrap-root-")
+        leaf = os.path.join(sandbox_dir, "pid-999999")
+        os.makedirs(os.path.join(leaf, "home"))
+        q.BWRAP_SANDBOX_DIR = sandbox_dir
+        q._BWRAP_HOME_CACHE[:] = [os.path.join(leaf, "home")]
+        try:
+            q.set_scratch_keep(True)
+            q._cleanup_bwrap_home()
+            self.assertTrue(os.path.exists(
+                os.path.join(leaf, q.SCRATCH_KEEP_MARKER)))
+            with patch("ollamaquery2.os.kill", side_effect=ProcessLookupError):
+                q._sweep_dead_bwrap_homes()
+            self.assertTrue(os.path.isdir(leaf))
+            q.set_scratch_keep(False)
+            q._cleanup_bwrap_home()
+            self.assertFalse(os.path.exists(leaf))
+        finally:
+            q.BWRAP_SANDBOX_DIR = saved_dir
+            q._BWRAP_HOME_CACHE[:] = saved_cache
+            q.set_scratch_keep(saved_keep)
+            shutil.rmtree(sandbox_dir, ignore_errors=True)
+
     def test_probe_failure_refuses_and_warns_once(self):
         seen, err = [], io.StringIO()
         with patch("ollamaquery2.shutil.which", return_value="/usr/bin/bwrap"), \
@@ -2446,6 +2477,130 @@ class TestAgenticPresets(unittest.TestCase):
     def test_unknown_preset_raises(self):
         with self.assertRaises(ValueError):
             q.resolve_preset("yolo-max")
+
+    def test_scratch_preset_projection(self):
+        preset = q.resolve_preset("scratch")
+        self.assertEqual(preset.engine, "none")
+        self.assertEqual(preset.approval, "plan")
+        self.assertEqual(set(preset.tools),
+                         set(q.PLAN_MODE_TOOLS) | {"write_file", "edit_file"})
+        for hidden in ("run_command", "run_python", "patch", "apply_patch"):
+            self.assertNotIn(hidden, preset.tools)
+        self.assertIn("scratch write", preset.labels())
+
+    def test_scratch_preset_is_plan_plus_a_writable_scratch(self):
+        loop = self._loop()
+        with contextlib.redirect_stderr(io.StringIO()):
+            loop.run_handle_agentic("/agentic preset scratch")
+        self.assertEqual(self.ctx.preset, "scratch")
+        self.assertTrue(self.ctx.agentic_mode)
+        self.assertFalse(self.ctx.plan_mode)
+        self.assertFalse(self.ctx.auto_confirm)
+        self.assertEqual(self.ctx.executor_mode, "none")
+        self.assertIn("Scratch-write planning mode", self.ctx.system_prompt)
+        self.assertIn("write_file and edit_file are available",
+                      self.ctx.system_prompt)
+        # The scratch itself is readable; a draft the model cannot re-read is
+        # unusable, and the old wording said "project's current working directory".
+        self.assertIn("Reading stays confined to the project and the session scratch",
+                      self.ctx.system_prompt)
+        self.assertNotIn("Never attempt write_file, run_python",
+                         self.ctx.system_prompt)
+        self.assertTrue(q.strict_path_confinement(self.ctx))
+        self.assertTrue(q.scratch_writes_allowed(self.ctx))
+        surface = q.agentic_active_tools(self.ctx)
+        self.assertIn("write_file", surface)
+        self.assertIn("edit_file", surface)
+        self.assertNotIn("run_command", surface)
+        self.assertNotIn("apply_patch", surface)
+        self.assertEqual(loop.tool_registry.executor.mode, "none")
+        self.assertIn("paths=cwd+scratch(write)",
+                      q.agentic_stance_line(self.ctx, self.ctx.executor_mode))
+
+    def test_scratch_preset_excludes_mcp_read_only_tools(self):
+        """A server's readOnlyHint is declarative; this stance promises writes."""
+        class Manager:
+            def plan_read_only_names(self):
+                return {"srv__read"}
+
+        saved_manager = getattr(self.ctx, "mcp_manager", None)
+        try:
+            self.ctx.mcp_manager = Manager()
+            self.ctx.preset = "scratch"
+            self.ctx.plan_mode = False
+            self.ctx.plan_run = False
+            surface = q.agentic_active_tools(self.ctx)
+            self.assertEqual(surface, set(q.SCRATCH_MODE_TOOLS))
+            self.assertNotIn("srv__read", surface)
+        finally:
+            self.ctx.mcp_manager = saved_manager
+
+    def test_scratch_preset_reads_keep_the_plan_confinement(self):
+        self.ctx.preset = "scratch"
+        self.ctx.plan_mode = False
+        self.ctx.plan_run = False
+        registry = self.ctx.create_tool_registry()
+        # Inside the project: readable.
+        ok = registry.execute("read_file", {"file_path": "ollamaquery2.py", "limit": 1})
+        self.assertTrue(ok["success"], ok.get("error"))
+        # Outside the project: refused, not prompted.
+        with patch.object(q.PathAcl, "prompt",
+                          side_effect=AssertionError("no prompt in scratch preset")):
+            denied = registry.execute("read_file", {"file_path": "/etc/hosts"})
+        self.assertFalse(denied["success"])
+        self.assertIn("[path ACL denied]", denied["error"])
+
+    def test_scratch_preset_never_writes_the_project(self):
+        self.ctx.preset = "scratch"
+        self.ctx.plan_mode = False
+        self.ctx.plan_run = False
+        registry = self.ctx.create_tool_registry()
+        project_file = os.path.join(os.getcwd(), "scratch-preset-should-not-exist.txt")
+        with patch.object(q.ToolRegistry, "_prompt_confirm",
+                          side_effect=AssertionError("no prompt in scratch preset")):
+            denied = registry.execute("write_file",
+                                      {"file_path": project_file, "content": "x"})
+            ok = registry.execute(
+                "write_file",
+                {"file_path": os.path.join(q._scratch_root(), "draft.txt"),
+                 "content": "x"})
+        self.assertFalse(denied["success"])
+        self.assertIn("writes only under the session scratch", denied["error"])
+        self.assertFalse(os.path.exists(project_file))
+        self.assertTrue(ok["success"], ok.get("error"))
+
+    def test_a_shell_less_preset_never_makes_a_forced_bwrap_project_writable(self):
+        """`read`/`scratch` have no shell; a forced bwrap must still mount ro."""
+        for name in ("read", "scratch"):
+            preset = q.resolve_preset(name)
+            self.assertEqual(preset.project, "none")
+            executor = q.Executor(mode="bwrap", bwrap_project=preset.project)
+            self.assertEqual(executor.bwrap_project, "ro")
+        # The explicit modes keep their meaning.
+        self.assertEqual(q.Executor(bwrap_project="rw").bwrap_project, "rw")
+        self.assertEqual(q.Executor(bwrap_project="ro").bwrap_project, "ro")
+
+    def test_executor_mode_none_refuses_instead_of_falling_back_to_the_host(self):
+        result = q.Executor(mode="none").run("touch should-not-exist.txt")
+        self.assertEqual(result["returncode"], -1)
+        self.assertIn("no shell", result["stderr"])
+        self.assertEqual(result["stdout"], "")
+        self.assertFalse(os.path.exists("should-not-exist.txt"))
+
+    def test_applying_a_shell_less_preset_replaces_the_previous_mount_policy(self):
+        """A later `/agentic sandbox bwrap` must not inherit a `work` rw project."""
+        loop = self._loop()
+        with patch.object(q.Executor, "_bwrap_probe", return_value=True), \
+             patch.object(q.Executor, "_bwrap_ready", return_value=True), \
+             contextlib.redirect_stderr(io.StringIO()):
+            loop.run_handle_agentic("/agentic preset work")
+            loop.run_handle_agentic("/agentic preset scratch")
+            self.assertEqual(self.ctx.executor_mode, "none")
+            self.assertEqual((self.ctx.bwrap_project, self.ctx.bwrap_net),
+                             ("ro", "none"))
+            loop.run_handle_agentic("/agentic sandbox bwrap")
+        self.assertEqual(loop.executor.mode, "bwrap")
+        self.assertEqual(loop.executor.bwrap_project, "ro")
 
     def test_read_preset_is_the_existing_plan(self):
         loop = self._loop()

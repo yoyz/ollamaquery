@@ -54,7 +54,9 @@ build temporaries persist between commands and are wiped at exit), plus
 `GIT_TERMINAL_PROMPT=0` so a read-only project can still run `git status`
 without an `index.lock` fight or a credential prompt. The sandbox home is
 removed at exit and dead-PID homes are swept at startup; `OLLAMAQUERY_KEEP_SCRATCH=1`
-keeps it for post-mortem, like the scratch dir.
+(or `/agentic scratch keep on`) keeps it for post-mortem, like the scratch dir.
+A kept leaf carries a `.keep` marker, so a later session's dead-PID sweep spares
+it (delete it manually when the post-mortem is over).
 
 Measured on this machine (bwrap 0.11.1):
 

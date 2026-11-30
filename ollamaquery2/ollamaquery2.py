@@ -526,7 +526,7 @@ COMMANDS = {
         'aliases': ['/agentic'],
         'category': 'Settings',
         'description': 'Configure agentic mode and sub-options',
-        'usage': '/agentic [on|off|full|auto|preset [read|exec|work|trusted]|plan [on|off|run]|sandbox [host|container|bwrap|status|reset|net shared|none|reset]|policy|tools [<list>|+n|-n|none|reset]|verbose|thinking|trace|log|acl|iterations|timeout|status]',
+        'usage': '/agentic [on|off|full|auto|preset [read|scratch|exec|work|trusted]|plan [on|off|run]|sandbox [host|container|bwrap|status|reset|net shared|none|reset]|policy|tools [<list>|+n|-n|none|reset]|verbose|thinking|trace|log|acl|scratch [path|list|clear|keep on|off]|iterations|timeout|status]',
         'handler': None
     },
     'listtool': {
@@ -4266,7 +4266,7 @@ AGENTIC_RULES_BLOCK = """## General rules
 - Be precise with file paths. If you create a file in a subdirectory, use the same path when compiling or reading it later.
 - Mirror the user's language — if they write in French, reply in French.
 - Use the dedicated tools instead of shell equivalents (`cat`, `head`, `tail`, `find`, `sed -i`, `echo >`): read_file pages large files and returns the `next` offset, grep/glob/list_directory are path-ACL checked, their output is not cut off by the observation cap, and they act on the host project even in sandbox mode. Write with write_file/edit_file whenever writing is allowed. Use run_command (when a shell is available) to RUN things — compilers, builds, tests, binaries, system inspection — and for what no tool covers.
-- Temporary files: write under `$TMPDIR` (the session scratch), not `/tmp`; the scratch is wiped at exit, so move anything you must keep into the project.
+- Temporary files: write under `$TMPDIR` (the session scratch), not `/tmp`; the scratch is wiped at exit (keep it with `/agentic scratch keep on`), so copy anything you must keep to its final place before the session ends.
 - A path refused by the path ACL (`[path ACL denied]`) means stop that attempt: do NOT retry it with run_command/run_python. Call path_policy once to see what you may use, then continue with an allowed path or tell the user what to grant.
 - The user's message may already include file contents they referenced (marked `[Content of local file ...]`). If the information you need is already in the conversation, answer directly — do NOT call tools merely to confirm, re-read, or "explore" what you were already given."""
 
@@ -4305,6 +4305,18 @@ You may inspect files and run commands, but you must NOT modify the project.
 - write_file, edit_file, patch and apply_patch are disabled in this preset. There is no way to change project files here — do not try to route around it with a shell command.
 - There is no network in the command sandbox and fetch_url is disabled. Do not attempt downloads or installs. The cluster tool is NOT part of this preset: it inspects a cluster from the harness, which would break the no-network promise. If the task needs it, say so and suggest the `read` preset.
 - Use read_file/list_directory/glob/grep/git_inspect/path_policy to inspect, and run_command/run_python to build, test or execute. Report what you find; state clearly what the user would need to change (a file edit, a grant, or the `work` preset)."""
+
+# `scratch` preset block: the plan-like stance with one writable root. The
+# project is read-only, the session scratch dir is the only place to write, and
+# there is no shell — so the model cannot route a project write around the ACL.
+AGENTIC_SCRATCH_BLOCK = """## Scratch-write planning mode
+You are inspecting a project that is READ-ONLY for you. You may write ONLY inside the session scratch directory (listed under `## Path access`).
+
+- write_file and edit_file are available, but any target outside the session scratch directory is REFUSED automatically. The project, $HOME, /tmp and system paths are read-only to you.
+- Every other write tool is disabled: run_command, run_python, patch and apply_patch are not part of this preset, and there is no shell.
+- Use the scratch for drafts, generated artifacts, temporary copies and experiments. When something should be kept, describe it in your answer and say where it belongs: the user copies it into the project. Do not try to move it there yourself.
+- Reading stays confined to the project and the session scratch.
+- When you have gathered enough information, present a clear, step-by-step plan to the user. Do NOT execute the plan yourself."""
 
 # Registry mapping format style names to their blocks.
 AGENTIC_FORMAT_REGISTRY = {
@@ -4422,6 +4434,8 @@ def get_agentic_prompt(model_name: str, tool_defs_block: str = "",
         blocks.append(AGENTIC_PLAN_RUN_BLOCK if plan_run else AGENTIC_PLAN_BLOCK)
     elif preset == "exec":
         blocks.append(AGENTIC_EXEC_BLOCK)
+    elif preset == "scratch":
+        blocks.append(AGENTIC_SCRATCH_BLOCK)
     blocks.append(AGENTIC_RULES_BLOCK)
     return "\n\n".join(blocks)
 
@@ -8688,7 +8702,8 @@ def _sweep_dead_bwrap_homes() -> None:
 
     The directory is per-process (`<root>/pid-<n>/home`), so a crashed session
     must not accumulate gigabytes of pip/npm caches forever. A live session is
-    never touched, however idle (the same liveness rule as the spill dirs).
+    never touched, however idle (the same liveness rule as the spill dirs). A
+    leaf kept on request carries the `.keep` marker and is never swept.
     """
     try:
         entries = os.listdir(BWRAP_SANDBOX_DIR)
@@ -8703,6 +8718,9 @@ def _sweep_dead_bwrap_homes() -> None:
             continue
         if pid == os.getpid():
             continue
+        leaf = os.path.join(BWRAP_SANDBOX_DIR, entry)
+        if _leaf_is_kept(leaf):
+            continue
         try:
             os.kill(pid, 0)
             continue          # owner still alive
@@ -8711,7 +8729,7 @@ def _sweep_dead_bwrap_homes() -> None:
         except (PermissionError, OSError):
             continue          # cannot prove it is dead -> leave it alone
         try:
-            shutil.rmtree(os.path.join(BWRAP_SANDBOX_DIR, entry))
+            shutil.rmtree(leaf)
         except OSError:
             pass
 
@@ -8720,9 +8738,10 @@ def _cleanup_bwrap_home() -> None:
     """Remove this session's sandbox home at exit (best effort)."""
     if not _BWRAP_HOME_CACHE:
         return
-    if os.environ.get("OLLAMAQUERY_KEEP_SCRATCH"):
-        return
     leaf = os.path.dirname(_BWRAP_HOME_CACHE[0])
+    if scratch_keep_requested():
+        _mark_leaf_kept(leaf)
+        return
     try:
         shutil.rmtree(leaf)
     except OSError:
@@ -9016,7 +9035,9 @@ class Executor:
         """Initialize the executor with its mode and sandbox settings.
 
         Args:
-            mode: "host", "container" or "bwrap".
+            mode: "host", "container", "bwrap", or "none" (a preset with no
+                shell: `run()` refuses, so an unexpected call cannot silently
+                fall back to the host).
             container_runtime: podman/docker runtime (defaults to env or podman).
             container_image: Image for container mode (defaults to env or
                 DEFAULT_CONTAINER_IMAGE).
@@ -9028,6 +9049,9 @@ class Executor:
             container_cpus: CPU ceiling for the throwaway container (defaults to
                 env or DEFAULT_CONTAINER_CPUS); same caveat.
             bwrap_project: "rw" or "ro" mount mode for the project in bwrap.
+                Anything else (e.g. "none" from a shell-less preset whose engine
+                was forced to bwrap) is mounted **ro**: an unrecognized value
+                must never silently make the project writable.
             bwrap_net: "shared" or "none" network in bwrap.
             bwrap_binds: Extra [(path, "ro"|"rw")] mounts, applied after the
                 default policy (so an rw bind can lift a read-only subtree).
@@ -9045,7 +9069,9 @@ class Executor:
                        or DEFAULT_CONTAINER_MEMORY)
         self.cpus = (container_cpus or os.environ.get("OLLAMAQUERY_CONTAINER_CPUS")
                      or DEFAULT_CONTAINER_CPUS)
-        self.bwrap_project = "ro" if bwrap_project == "ro" else "rw"
+        # Fail safe: only the explicit "rw" makes the project writable. `none`
+        # (read/scratch, whose preset has no shell) and any typo mount ro.
+        self.bwrap_project = "rw" if bwrap_project == "rw" else "ro"
         self.bwrap_net = "none" if bwrap_net == "none" else "shared"
         self.bwrap_binds = list(bwrap_binds or [])
         self.bwrap_rw = list(bwrap_rw or [])
@@ -9255,6 +9281,10 @@ class Executor:
         if self.mode == "bwrap":
             probe = "" if self._bwrap_state != "failed" else " — UNAVAILABLE"
             return f"bwrap ({self.describe_target()}; {self.describe_limits()}{probe})"
+        if self.mode == "none":
+            # The scratch preset has no shell: no command can run, so calling
+            # the (unused) fallback "host" would describe the wrong boundary.
+            return "none (no shell)"
         if self.mode != "container":
             return "host"
         return f"container ({self.describe_target()}; {self.describe_limits()})"
@@ -9480,6 +9510,13 @@ class Executor:
             dict with stdout, stderr, returncode. In bwrap mode a failed probe
             returns a refusal message and never falls back to the host.
         """
+        if self.mode == "none":
+            # Shell-less presets (read/scratch) own no engine. If a tool path
+            # ever reaches the executor anyway, refuse instead of running the
+            # command on the host with the gate as the only barrier.
+            return {"stdout": "",
+                    "stderr": "no shell in this preset (executor mode 'none')",
+                    "returncode": -1}
         if self.mode == "bwrap":
             policy_error = self._bwrap_policy_error()
             if policy_error:
@@ -9585,7 +9622,7 @@ AGENTIC_TOOL_DEFS = {
         }
     },
     "write_file": {
-        "description": "Write text content to a file. Creates subdirectories if needed. Overwrites existing files. For temporary artifacts (build output, test files) use the session scratch dir listed under `## Path access` — it is read+write with no confirmation and wiped at exit; anything worth keeping belongs in the project.",
+        "description": "Write text content to a file. Creates subdirectories if needed. Overwrites existing files. For temporary artifacts (build output, test files) use the session scratch dir listed under `## Path access` — it is read+write with no confirmation and wiped at exit; copy anything worth keeping out of it before the session ends.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -9767,6 +9804,16 @@ PLAN_MODE_TOOLS = {"read_file", "glob", "grep", "list_directory", "fetch_url",
 # ACL as usual.
 PLAN_MODE_RUN_TOOLS = PLAN_MODE_TOOLS | {"run_command"}
 
+# The two file-writing tools that enforce the Path ACL on their target before
+# touching the disk. The scratch preset exposes exactly these on top of the
+# read-only surface: `read` keeps its literal "no write" promise, while the
+# scratch stance is the TODO §7.5 case (read-only project, one writable root).
+# `patch` is excluded because it runs the `patch` binary through the Executor,
+# and `apply_patch` is excluded because it applies a multi-file diff without an
+# ACL check per target — neither can be bounded to the scratch dir today.
+SCRATCH_WRITE_TOOLS = frozenset({"write_file", "edit_file"})
+SCRATCH_MODE_TOOLS = PLAN_MODE_TOOLS | SCRATCH_WRITE_TOOLS
+
 
 def plan_active_tools(ctx) -> set:
     """Return the plan-mode tool surface for `ctx` (strict vs run tier).
@@ -9811,11 +9858,11 @@ EXEC_MODE_TOOLS = ((PLAN_MODE_TOOLS - HARNESS_NETWORK_TOOLS)
                    | {"run_command", "run_python"})
 
 # Agentic presets (TODO.md §7.8 MVP). A preset is a stance: intent (prompt),
-# surface (visible tools), approval and mount policy. The MVP keeps four fixed
+# surface (visible tools), approval and mount policy. The MVP keeps fixed
 # presets and no subset/allow-ask-gate map; the resolver is still the single
 # source so the prompt, the tools schema, the confirmation gate and the
 # Executor cannot disagree.
-PRESET_NAMES = ("read", "exec", "work", "trusted")
+PRESET_NAMES = ("read", "scratch", "exec", "work", "trusted")
 PRESET_ALIASES = {"plan": "read", "full": "trusted", "auto": "trusted"}
 
 
@@ -9824,16 +9871,26 @@ class AgenticPreset:
     """One preset's four projections (prompt, tools, approval, mounts)."""
 
     name: str
-    intent: str                  # "read" | "exec" | "work" | "trusted"
+    intent: str                  # "read" | "scratch" | "exec" | "work" | "trusted"
     tools: Optional[frozenset]   # None = every tool
     approval: str                # "plan" | "auto"
     engine: str                  # "none" | "bwrap" | "host"
     project: str                 # "none" | "rw" | "ro"
     net: str                     # "none" | "shared"
 
+    def surface_label(self) -> str:
+        """Human-readable tool surface (shared by the list and status lines)."""
+        if self.tools is None:
+            return "all"
+        if self.name == "read":
+            return f"{len(self.tools)} read-only"
+        if self.name == "scratch":
+            return f"{len(self.tools)} read + scratch write"
+        return f"{len(self.tools)} read/exec"
+
     def labels(self) -> str:
         """Human-readable surface + sandbox summary (status line)."""
-        surface = "all" if self.tools is None else f"{len(self.tools)} read/exec"
+        surface = self.surface_label()
         if self.engine == "none":
             sandbox = "none"
         elif self.engine == "bwrap":
@@ -9846,6 +9903,13 @@ class AgenticPreset:
 _PRESETS = {
     "read": AgenticPreset(
         name="read", intent="read", tools=frozenset(PLAN_MODE_TOOLS),
+        approval="plan", engine="none", project="none", net="none"),
+    # Plan-like stance with one writable root: the project stays read-only, and
+    # write_file/edit_file may only target the session scratch dir (the Path ACL
+    # enforces it). No shell: a host command cannot be bounded to the scratch,
+    # and bwrap already provides that shape with the `exec` preset.
+    "scratch": AgenticPreset(
+        name="scratch", intent="scratch", tools=frozenset(SCRATCH_MODE_TOOLS),
         approval="plan", engine="none", project="none", net="none"),
     "exec": AgenticPreset(
         name="exec", intent="exec", tools=frozenset(EXEC_MODE_TOOLS),
@@ -9898,24 +9962,58 @@ def resolve_preset(name_or_ctx) -> AgenticPreset:
 def strict_path_confinement(ctx) -> bool:
     """True when file-tool paths are confined to the CWD with no prompts.
 
-    Strict `/agentic plan` and the `exec` preset share this behaviour: `ask`
-    becomes a hard deny and implicit home reads are refused, while explicit
-    session read grants survive (cluster spill paging). `exec` needs it so a
-    read-only preset cannot be used to read `~/.ssh` while its shell is
-    confined by mounts.
+    Strict `/agentic plan`, the `scratch` preset and `exec` share this
+    behaviour: `ask` becomes a hard deny and implicit home reads are refused,
+    while explicit session read grants survive (cluster spill paging). `exec`
+    needs it so a read-only preset cannot be used to read `~/.ssh` while its
+    shell is confined by mounts; `scratch` adds one write root (the session
+    scratch dir) on top of the same read confinement.
 
     Args:
         ctx: CommandContext (or None).
 
     Returns:
-        True for strict plan and for the `exec` preset.
+        True for strict plan, `scratch` and the `exec` preset.
     """
     if ctx is None:
         return False
     preset = resolve_preset(ctx)
     # `read-run` is the deeper plan tier: paths are no longer confined, and the
     # shell is available but confirmed per command.
-    return preset.name in ("read", "exec")
+    return preset.name in ("read", "scratch", "exec")
+
+
+def scratch_writes_allowed(ctx) -> bool:
+    """True when the active stance is `scratch` (project read-only, scratch rw).
+
+    This is the one asymmetry `strict_path_confinement` cannot express: reads
+    stay CWD-confined, but a write whose realpath is inside the session scratch
+    dir is allowed instead of denied. The carve-out is deliberately gated on
+    the preset, so `read` keeps its literal "no write" promise even if a future
+    change adds a write tool to the plan tier.
+
+    Args:
+        ctx: CommandContext (or None).
+
+    Returns:
+        True for the `scratch` preset.
+    """
+    return ctx is not None and resolve_preset(ctx).name == "scratch"
+
+
+def agentic_paths_label(ctx) -> str:
+    """Short `/agentic status`/policy label for the path axis of `ctx`.
+
+    Args:
+        ctx: CommandContext (or None).
+
+    Returns:
+        "cwd+scratch(write)" for the scratch preset, "cwd" under strict
+        confinement, else "home".
+    """
+    if scratch_writes_allowed(ctx):
+        return "cwd+scratch(write)"
+    return "cwd" if strict_path_confinement(ctx) else "home"
 
 
 def sandbox_network_disabled(ctx) -> bool:
@@ -9942,13 +10040,16 @@ def agentic_active_tools(ctx) -> Optional[set]:
 
     The frozen preset's `tools` is the source; only the two plan tiers add the
     read-only MCP tools, which live in the manager rather than in `_PRESETS`.
+    `scratch` deliberately does not: MCP "read-only" is declarative, and this
+    stance promises that **nothing** writes the project, so it cannot delegate
+    that promise to a server's annotation.
 
     Args:
         ctx: CommandContext (or None).
 
     Returns:
-        A set of allowed tool names for `read`/`read-run`/`exec`/network-isolated
-        `work`, else None.
+        A set of allowed tool names for `read`/`read-run`/`scratch`/`exec`/
+        network-isolated `work`, else None.
     """
     preset = resolve_preset(ctx)
     if preset.tools is None:
@@ -9961,8 +10062,9 @@ def agentic_active_tools(ctx) -> Optional[set]:
         return None
     if preset.name in ("read", "read-run"):
         return plan_active_tools(ctx)
-    # `exec`: no MCP, whose "read-only" is declarative and whose network use
-    # would make `net none` a lie.
+    # `scratch` and `exec`: no MCP, whose "read-only" is declarative (the
+    # scratch stance's whole promise is that writes are bounded, and `exec`
+    # additionally promises no network).
     return set(preset.tools)
 
 
@@ -10012,13 +10114,13 @@ def agentic_stance_line(ctx, executor_mode: str = "host") -> str:
     """One-line projection of the four axes for `/agentic status` (L2).
 
     Display only, and derived from the same helpers the gate uses
-    (`agentic_effective_names`, `strict_path_confinement`), so the line cannot
-    describe a surface the tools do not enforce. `paths` has only the preset
-    values for now (`cwd`/`home`); the `any` axis is L3.
+    (`agentic_effective_names`, `agentic_paths_label`), so the line cannot
+    describe a surface the tools do not enforce. `paths` uses the preset values
+    (`cwd`/`cwd+scratch(write)`/`home`); the `any` axis is L3.
 
     Args:
         ctx: CommandContext (or None).
-        executor_mode: The active engine ("host"/"bwrap"/"container").
+        executor_mode: The active engine ("host"/"bwrap"/"container"/"none").
 
     Returns:
         `Agentic=on  tools=…  paths=…  shell=…  approve=…  sandbox=…`
@@ -10030,15 +10132,16 @@ def agentic_stance_line(ctx, executor_mode: str = "host") -> str:
         tools = f"all({total})"
     else:
         tools = f"{len(set(effective) & set(AGENTIC_TOOL_DEFS))}/{total}"
-    paths = "cwd" if strict_path_confinement(ctx) else "home"
+    paths = agentic_paths_label(ctx)
     if effective is not None and "run_command" not in effective:
         shell = "off"
     else:
         shell = "gate" if executor_mode == "host" else executor_mode
-    if getattr(ctx, "plan_mode", False) and not getattr(ctx, "plan_run", False):
-        approve = "plan"
-    elif getattr(ctx, "plan_run", False):
+    preset = resolve_preset(ctx)
+    if getattr(ctx, "plan_run", False):
         approve = "ask"
+    elif preset.approval == "plan":
+        approve = "plan"
     elif getattr(ctx, "auto_confirm", False):
         approve = "auto"
     else:
@@ -10342,12 +10445,46 @@ atexit.register(_cleanup_spill_files)
 # exit. Only the leaf is removed — the `/tmp/ollamaquery` parent stays (0700,
 # ours) so the next session reuses it without redoing the ownership check.
 #
-# `OLLAMAQUERY_KEEP_SCRATCH=1` keeps the leaf for post-mortem debugging.
+# `OLLAMAQUERY_KEEP_SCRATCH=1` keeps the leaf for post-mortem debugging; the
+# runtime `/agentic scratch keep on|off` override wins over the environment.
 SCRATCH_KEEP_ENV = "OLLAMAQUERY_KEEP_SCRATCH"
 TEMP_ROOT = os.path.realpath(tempfile.gettempdir())
 SCRATCH_PARENT = os.path.join(TEMP_ROOT, "ollamaquery")
 SCRATCH_ROOT = os.path.join(SCRATCH_PARENT, f"pid-{os.getpid()}")
+# A leaf kept at exit carries this marker. Without it the next session's
+# dead-PID sweep would delete the very directory the user asked to keep (the
+# owner is gone by definition once the session ended), which made
+# `OLLAMAQUERY_KEEP_SCRATCH=1` mostly useless across restarts.
+SCRATCH_KEEP_MARKER = ".keep"
 _scratch_root_cache: list = []   # one-slot cache: [path]
+_scratch_keep_override: list = [None]   # None = environment decides; True/False = command
+
+
+def _leaf_is_kept(path: str) -> bool:
+    """True when `path` carries the marker that exempts it from the dead-PID sweep.
+
+    Args:
+        path: A scratch or sandbox-home leaf directory.
+
+    Returns:
+        True when the `.keep` marker exists.
+    """
+    return os.path.exists(os.path.join(path, SCRATCH_KEEP_MARKER))
+
+
+def _mark_leaf_kept(path: str) -> None:
+    """Mark a leaf as deliberately kept, so the next session's sweep spares it.
+
+    Args:
+        path: The leaf directory (best effort: a failure only means the next
+            sweep will remove it, which is the pre-marker behaviour).
+    """
+    try:
+        with open(os.path.join(path, SCRATCH_KEEP_MARKER), "w",
+                  encoding="utf-8") as handle:
+            handle.write("kept at session exit\n")
+    except OSError:
+        pass
 
 
 def _path_is_within(path: str, root: str) -> bool:
@@ -10426,6 +10563,31 @@ def _scratch_root() -> str:
     return _scratch_root_cache[0]
 
 
+def scratch_keep_requested() -> bool:
+    """Whether the scratch dir (and the sandbox HOME) must survive the session.
+
+    Precedence: the runtime `/agentic scratch keep on|off` override, then
+    `OLLAMAQUERY_KEEP_SCRATCH`, then the default (remove). Resolved at cleanup
+    time, so changing it late in a session still applies.
+
+    Returns:
+        True when the leaves must be kept for post-mortem inspection.
+    """
+    if _scratch_keep_override[0] is not None:
+        return bool(_scratch_keep_override[0])
+    return bool(os.environ.get(SCRATCH_KEEP_ENV))
+
+
+def set_scratch_keep(value: Optional[bool]) -> None:
+    """Set the session override for end-of-session retention.
+
+    Args:
+        value: True keeps the scratch and sandbox HOME, False removes them,
+            None hands the decision back to `OLLAMAQUERY_KEEP_SCRATCH`.
+    """
+    _scratch_keep_override[0] = value
+
+
 def _sweep_dead_scratch_dirs() -> None:
     """Remove `pid-<n>` scratch dirs whose process no longer exists.
 
@@ -10445,15 +10607,19 @@ def _sweep_dead_scratch_dirs() -> None:
         pid = int(match.group(1))
         if pid == os.getpid() or _pid_alive(pid):
             continue
-        shutil.rmtree(os.path.join(SCRATCH_PARENT, name), ignore_errors=True)
+        leaf = os.path.join(SCRATCH_PARENT, name)
+        if _leaf_is_kept(leaf):
+            continue
+        shutil.rmtree(leaf, ignore_errors=True)
 
 
 def _cleanup_scratch_dir() -> None:
     """Remove this session's scratch leaf (and dead sessions' leaves) at exit."""
-    keep = bool(os.environ.get(SCRATCH_KEEP_ENV))
+    keep = scratch_keep_requested()
     if keep and _scratch_root_cache:
+        _mark_leaf_kept(_scratch_root_cache[0])
         sys.stderr.write(colorize(
-            f"[Scratch] kept on request ({SCRATCH_KEEP_ENV}): {_scratch_root_cache[0]}\n", 'muted'))
+            f"[Scratch] kept on request: {_scratch_root_cache[0]}\n", 'muted'))
     elif _scratch_root_cache:
         shutil.rmtree(_scratch_root_cache[0], ignore_errors=True)
     _sweep_dead_scratch_dirs()
@@ -10888,7 +11054,8 @@ class PathAcl:
         return lines
 
     def describe(self, plan_strict: bool = False,
-                 limit: int = PATH_POLICY_MAX_SESSION_RULES) -> list:
+                 limit: int = PATH_POLICY_MAX_SESSION_RULES,
+                 scratch_writes: bool = False) -> list:
         """Render the effective policy as bounded, model-facing lines.
 
         One source for both views, so they cannot drift: the agentic system
@@ -10900,12 +11067,21 @@ class PathAcl:
             plan_strict: True in `/agentic plan` (CWD-only, no shell), which
                 replaces the normal allow/ask/deny summary.
             limit: Max session rules to echo before collapsing to "+N more".
+            scratch_writes: True for the `scratch` preset: the CWD stays
+                read-only, but the session scratch dir is read+write.
 
         Returns:
             List of short lines (no leading header, no remedy line).
         """
         cwd = os.path.realpath(os.getcwd())
         home = os.path.realpath(os.path.expanduser("~"))
+        if plan_strict and scratch_writes:
+            return [
+                f"allowed : {cwd} (read only — this preset never writes the project)",
+                f"          {_scratch_root()} (session scratch, read+write — "
+                "drafts and build output; wiped at exit unless kept)",
+                "denied  : every other path, and every write outside the scratch",
+            ]
         if plan_strict:
             return [
                 f"allowed : {cwd} (read only — strict plan mode, no shell)",
@@ -11017,7 +11193,8 @@ class PathAcl:
 
 
 def _acl_policy_block(acl: Optional['PathAcl'], plan_strict: bool = False,
-                      detail: str = "full", executor_mode: str = "host") -> str:
+                      detail: str = "full", executor_mode: str = "host",
+                      scratch_writes: bool = False) -> str:
     """Render the session path policy as a reminder block.
 
     Two consumers, one renderer:
@@ -11033,11 +11210,15 @@ def _acl_policy_block(acl: Optional['PathAcl'], plan_strict: bool = False,
         acl: The session PathAcl (None → empty string, e.g. no context).
         plan_strict: True in strict `/agentic plan` (CWD-only, no shell).
         detail: "allowed" (prompt) or "full" (tool output).
-        executor_mode: "host", "bwrap" or "container" — decides which half of the
-            policy is described for the shell. On the host the gate enforces the
-            same rules as the file tools; in a sandbox the shell bypasses the
-            gate and the **mounts** decide what it can reach, so promising that
-            "the same policy applies to run_command" there is false.
+        executor_mode: "host", "bwrap", "container" or "none" — decides which
+            half of the policy is described for the shell. On the host the gate
+            enforces the same rules as the file tools; in a sandbox the shell
+            bypasses the gate and the **mounts** decide what it can reach, so
+            promising that "the same policy applies to run_command" there is
+            false. "none" means the preset has no shell at all.
+        scratch_writes: True for the `scratch` preset (CWD read-only plus the
+            session scratch writable), so the rendered map does not claim
+            "every write" is denied.
 
     Returns:
         A multi-line block, or "" when no ACL is available.
@@ -11050,6 +11231,8 @@ def _acl_policy_block(acl: Optional['PathAcl'], plan_strict: bool = False,
     elif executor_mode == "container":
         shell_note = ("the shell runs in a container: its MOUNTS bound what it can "
                       "reach (the mount policy, not this ACL)")
+    elif executor_mode == "none":
+        shell_note = "this preset has no shell, so the policy above is the whole boundary"
     else:
         shell_note = ("the same policy applies to run_command/run_python through "
                       "the shell gate, so do not bypass")
@@ -11060,7 +11243,8 @@ def _acl_policy_block(acl: Optional['PathAcl'], plan_strict: bool = False,
                      "path_policy to see the full map or to check a path before using it")
         return "\n".join(lines)
     lines = ["path policy for this session:"]
-    lines.extend("  " + line for line in acl.describe(plan_strict=plan_strict))
+    lines.extend("  " + line for line in acl.describe(
+        plan_strict=plan_strict, scratch_writes=scratch_writes))
     lines.append("  needed outside these? the user grants it with "
                  "/agentic acl allow <path> read — " + shell_note)
     return "\n".join(lines)
@@ -11100,12 +11284,26 @@ def _acl_soft_decision(ctx: Optional['CommandContext'], op: str, realpath: str,
         # CWD (the $HOME read allowance), the session scratch dir and every
         # `ask` rule become a hard deny — no prompts. Explicit session allow
         # rules survive, for reads only, so e.g. the cluster spill dir remains
-        # pageable without reopening writes.
+        # pageable without reopening writes. The `scratch` preset is the one
+        # named exception: writes whose realpath is inside the session scratch
+        # dir stay allowed (the preset exists for exactly that), and the
+        # preset gate keeps `read` literally write-free.
         cwd_real = os.path.realpath(os.getcwd())
         try:
             in_cwd = os.path.commonpath([cwd_real, realpath]) == cwd_real
         except ValueError:
             in_cwd = False
+        if (scratch_writes_allowed(ctx) and decision == "allow"
+                and _path_is_within(realpath, _scratch_root())):
+            # The scratch is the one root the preset can read back AND write:
+            # a draft the model cannot re-read is not usable. The project (even
+            # inside CWD) and everything else stay read-only, so the CWD-write
+            # denial below still applies. A session deny/ask rule on the
+            # scratch wins because `decision` is already not "allow".
+            return "allow", rule, plan_strict, ""
+        if scratch_writes_allowed(ctx) and op == "write":
+            # One writable root: the project and everything else are read-only.
+            return "deny", rule, plan_strict, "plan"
         if decision == "allow" and not in_cwd:
             if not (rule is not None and rule.get("source") == "session" and op == "read"):
                 return "deny", rule, plan_strict, "plan"
@@ -11166,7 +11364,16 @@ def _path_acl_decision(ctx: Optional['CommandContext'], op: str, realpath: str, 
     acl.log_event(tool, realpath, decision, rule)
     if decision == "deny":
         head = f"[path ACL denied] {op} {realpath}"
-        if plan_strict:
+        hint = ACL_DENIAL_HINT
+        if plan_strict and scratch_writes_allowed(ctx):
+            # The scratch preset has no askable path either: the project is
+            # read-only and the only writable root is the scratch dir.
+            reason = ("this preset reads "
+                      f"{os.path.realpath(os.getcwd())} and writes only under "
+                      f"the session scratch ({_scratch_root()})")
+            hint = ("call path_policy for the allowed paths — this preset has "
+                    "no shell, so the ACL is the whole boundary")
+        elif plan_strict:
             # Plan mode has no askable path: reporting the rule ("ask /etc")
             # would invite a retry that can never succeed.
             reason = ("strict plan mode is confined to "
@@ -11185,11 +11392,14 @@ def _path_acl_decision(ctx: Optional['CommandContext'], op: str, realpath: str, 
         # A denial is a redirect, not a wall: the model's actual question is
         # usually "then where do I put this?", and the answer is one fixed path.
         redirect = ""
-        if not plan_strict and (op == "write"
-                                or (rule is not None and rule.get("kind") == "temp_root")):
+        if plan_strict and scratch_writes_allowed(ctx) and op == "write":
+            redirect = (f"; write temporary artifacts under {_scratch_root()} "
+                        "(the session scratch, wiped at exit)")
+        elif not plan_strict and (op == "write"
+                                  or (rule is not None and rule.get("kind") == "temp_root")):
             redirect = (f"; for temporary files use {_scratch_root()} "
                         "(read+write, wiped at exit)")
-        return "deny", f"{head} — {reason}{redirect}; {ACL_DENIAL_HINT}"
+        return "deny", f"{head} — {reason}{redirect}; {hint}"
     return "allow", None
 
 
@@ -11218,6 +11428,8 @@ def _policy_path_effect(ctx: Optional['CommandContext'], op: str,
     if cause == "blocked":
         return decision, "sensitive virtual file"
     if cause == "plan":
+        if scratch_writes_allowed(ctx):
+            return decision, "scratch preset: project read-only, scratch writable"
         return decision, "plan mode: CWD only"
     if cause == "home_implicit":
         return decision, "implicit $HOME read"
@@ -12204,7 +12416,8 @@ def _tool_handle_path_policy(self, args: dict) -> dict:
         return {"success": True,
                 "output": _acl_policy_block(
                     acl, plan_strict=plan_strict,
-                    executor_mode=getattr(ctx, "executor_mode", "host")),
+                    executor_mode=getattr(ctx, "executor_mode", "host"),
+                    scratch_writes=scratch_writes_allowed(ctx)),
                 "error": None}
 
     op = str(args.get("op", "read")).lower()
@@ -12231,7 +12444,12 @@ def _tool_handle_path_policy(self, args: dict) -> dict:
                 "/agentic acl allow <path> read. The shell is not the way around it: "
                 "it is bounded by the gate on the host and by the mounts in a sandbox",
     }[decision]
-    if cause == "home_implicit":
+    if decision == "deny" and plan_strict and scratch_writes_allowed(ctx):
+        advice = ("do not use it — this preset reads only the project, and its only "
+                  f"write root is the session scratch ({_scratch_root()})")
+    elif decision == "deny" and plan_strict:
+        advice = "do not use it — strict plan mode is confined to the project"
+    elif cause == "home_implicit":
         advice += (" — this path is inside $HOME but was not requested explicitly: "
                    "use ~/... or an absolute path")
     where = ("rule: " + (rule["path"] if rule.get("kind") == "prefix" else "home dotfile")
@@ -15840,8 +16058,11 @@ class ToolRegistry:
         run` tier), bypassing auto-confirm — exactly like the Path ACL's
         bypass-immune `ask` rules. A write inside the session scratch dir is
         exempt: that is the one place the model may use without asking (see
-        PathAcl), so re-asking at the tool layer would defeat it. Otherwise
-        destructive tools are confirmed unless auto-confirm is on.
+        PathAcl), so re-asking at the tool layer would defeat it. The `scratch`
+        preset never prompts for its two write tools either: the Path ACL
+        decides (allow inside the scratch, deny outside), so a prompt could
+        only offer something that is about to be refused. Otherwise destructive
+        tools are confirmed unless auto-confirm is on.
 
         Args:
             tool_name: Name of the tool to run.
@@ -15854,6 +16075,11 @@ class ToolRegistry:
             return True
         if self._ctx and getattr(self._ctx, 'plan_mode', False):
             return self._prompt_confirm(tool_name, args)
+        if (self._ctx and tool_name in SCRATCH_WRITE_TOOLS
+                and scratch_writes_allowed(self._ctx)):
+            # The ACL is the barrier: a project target is denied by the handler,
+            # so asking first would be a prompt for an action that cannot run.
+            return True
         if self._scratch_targeted(tool_name, args):
             return True
         manager = getattr(self._ctx, "mcp_manager", None) if self._ctx else None
@@ -15963,6 +16189,9 @@ class ToolRegistry:
                     label = "read-only plan mode"
                 elif getattr(self._ctx, "preset", "") == "exec":
                     label = "the exec preset (read + run, no project writes)"
+                elif scratch_writes_allowed(self._ctx):
+                    label = ("the scratch preset (project read-only; only "
+                             "write_file/edit_file inside the session scratch)")
                 elif sandbox_network_disabled(self._ctx):
                     label = ("the network-isolated sandbox (net none; "
                              "fetch_url and the cluster tool are harness egress)")
@@ -18163,10 +18392,11 @@ AGENTIC_SUBCOMMANDS = [
 ]
 AGENTIC_PLAN_ARGS = ['on', 'off', 'run']
 AGENTIC_ACL_ACTIONS = ['list', 'status', 'log', 'allow', 'ask', 'deny', 'remove', 'reset']
-AGENTIC_SCRATCH_ACTIONS = ['path', 'list', 'clear']
+AGENTIC_SCRATCH_ACTIONS = ['path', 'list', 'clear', 'keep']
 AGENTIC_FILES_ACTIONS = ['list', 'reset']
 AGENTIC_TOOL_ACTIONS = ['list', 'status', 'none', 'reset', 'read', 'git'] + sorted(AGENTIC_TOOL_DEFS)
-AGENTIC_PRESET_NAMES = ['read', 'exec', 'work', 'trusted', 'plan', 'full', 'auto', 'show']
+AGENTIC_PRESET_NAMES = ['read', 'scratch', 'exec', 'work', 'trusted',
+                        'plan', 'full', 'auto', 'show']
 AGENTIC_SANDBOX_ARGS = ['host', 'container', 'bwrap', 'status', 'reset', 'net']
 AGENTIC_SANDBOX_NET_ARGS = ['shared', 'none', 'reset', 'status']
 AGENTIC_SECOND_LEVEL = {'plan': AGENTIC_PLAN_ARGS, 'acl': AGENTIC_ACL_ACTIONS,
@@ -18176,8 +18406,11 @@ AGENTIC_SECOND_LEVEL = {'plan': AGENTIC_PLAN_ARGS, 'acl': AGENTIC_ACL_ACTIONS,
                         'preset': AGENTIC_PRESET_NAMES,
                         'logretention': ['1', '7', '30', 'reset'],
                         'sandbox': AGENTIC_SANDBOX_ARGS}
-# Third level: /agentic sandbox net <TAB>
-AGENTIC_THIRD_LEVEL = {('sandbox', 'net'): AGENTIC_SANDBOX_NET_ARGS}
+# Third level: /agentic sandbox net <TAB>, /agentic scratch keep <TAB>
+AGENTIC_THIRD_LEVEL = {
+    ('sandbox', 'net'): AGENTIC_SANDBOX_NET_ARGS,
+    ('scratch', 'keep'): ['on', 'off', 'status', 'reset'],
+}
 
 # /compact subcommands for tab completion (mirrors run_handle_compact usage)
 COMPACT_SUBCOMMANDS = ['now', 'force', 'llm', 'threshold', 'list', 'status']
@@ -21728,7 +21961,8 @@ class AgenticRunner:
             getattr(self.ctx, "path_acl", None),
             plan_strict=strict_path_confinement(self.ctx),
             detail="allowed",
-            executor_mode=getattr(self.ctx, "executor_mode", "host"))
+            executor_mode=getattr(self.ctx, "executor_mode", "host"),
+            scratch_writes=scratch_writes_allowed(self.ctx))
         if policy:
             content += "\n\n## Path access\n" + policy
         tools = None if include_tool_defs else self.tool_registry.openai_tools_spec()
@@ -24129,7 +24363,8 @@ class ChatLoop:
         else:
             tag = "chat"
         executor = getattr(self, "executor", None)
-        if executor is not None and getattr(executor, "mode", "host") != "host":
+        if (executor is not None
+                and getattr(executor, "mode", "host") in ("container", "bwrap")):
             tag += ":box"
         return tag
 
@@ -24683,11 +24918,11 @@ class ChatLoop:
         if subcmd == "plan":
             return self._agentic_toggle_plan(parts)
 
-        print(colorize("[Usage: /agentic [on|off|full|auto|preset [read|exec|work|trusted]|plan [on|off|run]|sandbox [host|container|bwrap|status|reset|net shared|none|reset]|policy|tools [<list>|+n|-n|none|reset]|verbose|thinking|trace|log|lazytool|acl|scratch [path|list|clear]|files [list|reset]|iterations <N>|timeout <N>|heartbeattokens <N>|compactthreshold <v>|logretention <days>|status]]", 'warning'), file=sys.stderr)
+        print(colorize("[Usage: /agentic [on|off|full|auto|preset [read|scratch|exec|work|trusted]|plan [on|off|run]|sandbox [host|container|bwrap|status|reset|net shared|none|reset]|policy|tools [<list>|+n|-n|none|reset]|verbose|thinking|trace|log|lazytool|acl|scratch [path|list|clear|keep [on|off|status|reset]]|files [list|reset]|iterations <N>|timeout <N>|heartbeattokens <N>|compactthreshold <v>|logretention <days>|status]]", 'warning'), file=sys.stderr)
         return False
 
     def _print_preset_list(self) -> bool:
-        """List the four MVP presets, their policy and the active one."""
+        """List the fixed presets, their policy and the active one."""
         active = resolve_preset(self.ctx).name
         print(colorize("\n[Agentic presets]", 'info'), file=sys.stderr)
         for name in PRESET_NAMES:
@@ -24695,8 +24930,9 @@ class ChatLoop:
             marker = ">" if name == active else " "
             print(f"  {marker} {name:<8} [{preset.labels()}]", file=sys.stderr)
         print(colorize(
-            "  aliases: plan=read, full=trusted; /agentic preset auto = trusted "
-            "(the bare /agentic auto stays the auto-confirm toggle)",
+            "  scratch = read-only project + write_file/edit_file under the session "
+            "scratch only; aliases: plan=read, full=trusted; /agentic preset auto = "
+            "trusted (the bare /agentic auto stays the auto-confirm toggle)",
             'muted'), file=sys.stderr)
         print(file=sys.stderr)
         return False
@@ -24722,19 +24958,23 @@ class ChatLoop:
         surface = all_tools if effective is None else set(effective)
         cwd = os.path.realpath(os.getcwd())
         scratch = os.path.realpath(_scratch_root())
-        plan_strict = strict_path_confinement(ctx)
         label = "plan run" if preset.name == "read-run" else preset.name
         tools_label = (f"all({len(all_tools)})" if effective is None
                        else f"{len(surface & all_tools)}/{len(all_tools)}")
         shell_label = ("off" if "run_command" not in surface
                        else ("gate" if mode == "host" else mode))
+        if getattr(ctx, "plan_run", False):
+            approve_label = "ask"
+        elif preset.approval == "plan":
+            approve_label = "plan"
+        else:
+            approve_label = "auto" if getattr(ctx, "auto_confirm", False) else "ask"
         print(colorize(f"\n[Policy] preset={label}  engine="
                        f"{executor.describe() if executor is not None else 'host'}",
                        'info'), file=sys.stderr)
         print(colorize(
-            f"  tools={tools_label}  paths={'cwd' if plan_strict else 'home'}  "
-            f"shell={shell_label}  approve="
-            f"{'auto' if getattr(ctx, 'auto_confirm', False) else 'ask'}",
+            f"  tools={tools_label}  paths={agentic_paths_label(ctx)}  "
+            f"shell={shell_label}  approve={approve_label}",
             'muted'), file=sys.stderr)
         print(file=sys.stderr)
         print(f"  {'KIND':<11} {'TARGET':<30} {'VERDICT':<11} REASON",
@@ -24818,7 +25058,7 @@ class ChatLoop:
         return False
 
     def _handle_agentic_scratch(self, parts: list) -> bool:
-        """Handle /agentic scratch [path|list|clear] — the model's writable temp dir.
+        """Handle /agentic scratch [path|list|clear|keep …] — the writable temp dir.
 
         Args:
             parts: Split /agentic args (parts[2] is the action or omitted).
@@ -24828,6 +25068,42 @@ class ChatLoop:
         """
         action = parts[2] if len(parts) > 2 else "path"
         root = _scratch_root()
+        if action in ("keep", "retain"):
+            value = parts[3].lower() if len(parts) > 3 else "status"
+            if value in ("status", "show"):
+                kept = scratch_keep_requested()
+                if _scratch_keep_override[0] is not None:
+                    origin = "session override"
+                else:
+                    env_state = ("set" if os.environ.get(SCRATCH_KEEP_ENV)
+                                 else "unset")
+                    origin = f"environment ({SCRATCH_KEEP_ENV}={env_state})"
+                print(colorize(
+                    f"\n[Scratch] at session exit: {'KEEP' if kept else 'REMOVE'} "
+                    f"({origin})", 'info'), file=sys.stderr)
+                print(f"  path: {root}", file=sys.stderr)
+                print(colorize(
+                    "  /agentic scratch keep on|off|reset — keep it (and the sandbox "
+                    "HOME) for post-mortem inspection, remove it, or hand the decision "
+                    "back to the environment", 'muted'), file=sys.stderr)
+                print(file=sys.stderr)
+                return False
+            if value in ("on", "yes", "true", "1"):
+                set_scratch_keep(True)
+            elif value in ("off", "no", "false", "0"):
+                set_scratch_keep(False)
+            elif value == "reset":
+                set_scratch_keep(None)
+            else:
+                print(colorize(
+                    "[Usage: /agentic scratch keep [on|off|status|reset]]",
+                    'warning'), file=sys.stderr)
+                return False
+            kept = scratch_keep_requested()
+            print(colorize(
+                f"[Scratch] at session exit: {'KEEP' if kept else 'REMOVE'} — {root}",
+                'info'), file=sys.stderr)
+            return False
         if action in ("path", "status"):
             total, count = 0, 0
             for dirpath, _dirnames, filenames in os.walk(root):
@@ -24837,13 +25113,16 @@ class ChatLoop:
                         count += 1
                     except OSError:
                         pass
+            kept = scratch_keep_requested()
             print(colorize(f"\n[Scratch] {root}", 'info'), file=sys.stderr)
             print(colorize(
                 f"  {count} file(s), {total} bytes — read+write with no confirmation; "
-                f"removed at session exit (keep with {SCRATCH_KEEP_ENV}=1)", 'muted'),
+                f"{'KEPT' if kept else 'removed'} at session exit", 'muted'),
                 file=sys.stderr)
-            print(colorize("  /agentic scratch list|clear — inspect or empty it", 'muted'),
-                  file=sys.stderr)
+            print(colorize(
+                "  /agentic scratch list|clear — inspect or empty it; "
+                "keep on|off — choose what happens at exit", 'muted'),
+                file=sys.stderr)
             executor = getattr(self.ctx, "executor", None)
             if executor is not None and getattr(executor, "mode", "host") == "container":
                 visible = executor._map_host_path(root)
@@ -24882,7 +25161,8 @@ class ChatLoop:
             print(colorize(f"[Scratch] cleared {removed} entr(y/ies) from {root}", 'info'),
                   file=sys.stderr)
             return False
-        print(colorize("[Usage: /agentic scratch [path|list|clear]]", 'warning'), file=sys.stderr)
+        print(colorize("[Usage: /agentic scratch [path|list|clear|keep [on|off|status|reset]]]",
+                       'warning'), file=sys.stderr)
         return False
 
     def _handle_agentic_files(self, parts: list) -> bool:
@@ -25584,9 +25864,14 @@ class ChatLoop:
                 f"(preset {preset.name} approval={preset.approval})", 'info'),
                 file=sys.stderr)
         self.ctx.executor_mode = engine
-        if engine == "bwrap":
-            self.ctx.bwrap_project = project
-            self.ctx.bwrap_net = net
+        # Store the mount policy of the active stance even when the engine is
+        # not bwrap. Otherwise a later `/agentic sandbox bwrap` inherits the
+        # previous preset's mounts: `read`/`scratch` (project "none") would keep
+        # a `work` rw project. "none" maps to ro — bwrap always mounts the
+        # project one way or the other, and a shell-less stance must not make it
+        # writable.
+        self.ctx.bwrap_project = "ro" if project == "none" else project
+        self.ctx.bwrap_net = net
         self.ctx.system_prompt = agentic_system_prompt(self.ctx)
         self.executor = self.ctx.create_executor()
         if getattr(self, "tool_registry", None) is not None:
@@ -25595,7 +25880,7 @@ class ChatLoop:
     def _print_preset_status(self) -> None:
         """Print the active preset, its policy and the effective tool surface."""
         preset = resolve_preset(self.ctx)
-        surface = "all" if preset.tools is None else f"{len(preset.tools)} read/exec"
+        surface = preset.surface_label()
         # The engine/sandbox part is read from the *actual* executor, not from
         # the preset: an explicit --sandbox-engine / --sandbox-bwrap-* override
         # must not be described as the preset's nominal policy.
@@ -25632,6 +25917,10 @@ class ChatLoop:
         elif preset.name == "read":
             print(colorize("[Sandbox] none — no shell; paths confined to the CWD",
                            'info'), file=sys.stderr)
+        elif preset.name == "scratch":
+            print(colorize(
+                f"[Sandbox] no shell — the project is read-only; writes go to "
+                f"{_scratch_root()} only", 'info'), file=sys.stderr)
         if (preset.name in ("work", "exec")
                 and getattr(self.ctx, "sandbox_engine_override", None) == "host"
                 and self.executor.mode == "host"):
@@ -25644,7 +25933,7 @@ class ChatLoop:
         """Handle `/agentic preset <name>` and the plan/full aliases.
 
         Args:
-            name: Preset name or alias (read/exec/work/trusted/plan/full/auto).
+            name: Preset name or alias (read/scratch/exec/work/trusted/plan/full/auto).
 
         Returns:
             False to keep the chat loop running.
@@ -25823,6 +26112,11 @@ class ChatLoop:
         print("  Defaults: CWD always allowed; reads inside ~ allowed; session scratch dir read+write.", file=sys.stderr)
         print(f"  {TEMP_ROOT} is denied except the scratch dir. Other outside reads ask; writes deny.", file=sys.stderr)
         print("  'ask' rules prompt per access and are never auto-approved.", file=sys.stderr)
+        if scratch_writes_allowed(getattr(self, "ctx", None)):
+            print(colorize(
+                "  Preset scratch: the project is READ-ONLY; only the session "
+                f"scratch ({_scratch_root()}) accepts writes.", 'warning'),
+                file=sys.stderr)
         print(file=sys.stderr)
         print(f"  {'OP':<6} {'ACTION':<7} {'PATH':<44} SOURCE", file=sys.stderr)
         print("  " + "-" * 74, file=sys.stderr)
@@ -25861,9 +26155,9 @@ class ChatLoop:
         """Display current agentic settings like /debug output."""
         c = self.ctx
         print(colorize("\n[Agentic Settings - Use /agentic <option> [value]]", 'info'), file=sys.stderr)
-        print("  Subcommands: on, off, full, auto, preset [read|exec|work|trusted], plan [on|off|run], sandbox [host|container|bwrap|status|reset|net shared|none|reset],", file=sys.stderr)
+        print("  Subcommands: on, off, full, auto, preset [read|scratch|exec|work|trusted], plan [on|off|run], sandbox [host|container|bwrap|status|reset|net shared|none|reset],", file=sys.stderr)
         print("               policy, tools [<list>|+n|-n|none|reset], verbose, thinking, trace, log, lazytool, iterations <N>, timeout <N>, heartbeattokens <N>,", file=sys.stderr)
-        print("               compactthreshold <v>, logretention <days>, acl, scratch [path|list|clear], files [list|reset], status", file=sys.stderr)
+        print("               compactthreshold <v>, logretention <days>, acl, scratch [path|list|clear|keep on|off], files [list|reset], status", file=sys.stderr)
         print(colorize(agentic_stance_line(c, self.executor.mode), 'info'), file=sys.stderr)
         print(file=sys.stderr)
 

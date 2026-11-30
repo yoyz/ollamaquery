@@ -292,6 +292,188 @@ class TestScratchDir(unittest.TestCase):
             shutil.rmtree(alive, ignore_errors=True)
 
 
+class TestScratchPresetPaths(unittest.TestCase):
+    """`scratch`: the project is read-only, the session scratch is the write root."""
+
+    def setUp(self):
+        self.ctx = FakeCtx()
+        self.ctx.preset = "scratch"
+        self.ctx.plan_mode = False
+        self.ctx.plan_run = False
+        self.scratch = m._scratch_root()
+
+    def _decide(self, op, path, raw=None):
+        real = os.path.realpath(os.path.expanduser(path))
+        return m._path_acl_decision(self.ctx, op, real, tool="probe",
+                                    raw_path=raw if raw is not None else path)
+
+    def test_writes_are_allowed_only_under_the_scratch(self):
+        decision, msg = self._decide("write", os.path.join(self.scratch, "draft", "a.txt"))
+        self.assertEqual((decision, msg), ("allow", None))
+        for target in (os.path.join(CWD, "out.txt"), "/tmp/x", "~/.bashrc", "/etc/hosts"):
+            with self.subTest(target=target):
+                decision, msg = self._decide("write", target)
+                self.assertEqual(decision, "deny")
+                self.assertIn("writes only under the session scratch", msg)
+
+    def test_the_project_is_read_only_even_inside_cwd(self):
+        """A CWD write must be refused: the plan-like stance never writes the project."""
+        self.assertEqual(m._acl_soft_decision(
+            self.ctx, "write", os.path.join(CWD, "out.txt"))[0], "deny")
+        self.assertEqual(m._acl_soft_decision(
+            self.ctx, "write", os.path.join(self.scratch, "a"))[0], "allow")
+
+    def test_reads_stay_confined_to_the_project_and_the_scratch(self):
+        self.assertEqual(self._decide("read", os.path.join(CWD, "a.txt"))[0], "allow")
+        # The preset must be able to read back a draft it wrote, or the draft
+        # is unusable.
+        self.assertEqual(self._decide("read", os.path.join(self.scratch, "a.txt"))[0],
+                         "allow")
+        self.assertEqual(self._decide("read", "~/.ssh/id_rsa")[0], "deny")
+
+    def test_a_session_deny_on_the_scratch_still_wins(self):
+        self.ctx.path_acl.add("write", "deny", self.scratch, source="session")
+        decision, _msg = self._decide("write", os.path.join(self.scratch, "a"))
+        self.assertEqual(decision, "deny")
+
+    def test_the_read_preset_does_not_get_the_write_grant(self):
+        """The carve-out is gated on the preset, not on strict confinement."""
+        self.ctx.preset = "read"
+        self.ctx.plan_mode = True
+        self.assertFalse(m.scratch_writes_allowed(self.ctx))
+        self.assertEqual(self._decide("write", os.path.join(self.scratch, "a"))[0],
+                         "deny")
+
+    def test_the_map_names_the_scratch_as_the_only_write_root(self):
+        full = " ".join(self.ctx.path_acl.describe(plan_strict=True, scratch_writes=True))
+        self.assertIn(self.scratch, full)
+        self.assertIn("read+write", full)
+        self.assertIn("every write outside the scratch", full)
+        # `read` keeps its literal no-write promise.
+        read_map = " ".join(self.ctx.path_acl.describe(plan_strict=True,
+                                                       scratch_writes=False))
+        self.assertIn("every write", read_map)
+        self.assertNotIn(self.scratch, read_map)
+
+    def test_path_policy_reports_the_scratch_verdict(self):
+        reg = m.ToolRegistry(ctx=self.ctx)
+        inside = reg.execute("path_policy", {"path": os.path.join(self.scratch, "a"),
+                                             "op": "write"})
+        self.assertIn("ALLOW", inside["output"])
+        outside = reg.execute("path_policy", {"path": "out.txt", "op": "write"})
+        self.assertIn("DENY", outside["output"])
+        self.assertIn("only write root is the session scratch", outside["output"])
+
+    def test_the_write_tools_never_prompt_in_this_preset(self):
+        reg = m.ToolRegistry(ctx=self.ctx)
+        target = os.path.join(self.scratch, "draft.txt")
+        with patch.object(m.ToolRegistry, "_prompt_confirm",
+                          side_effect=AssertionError("scratch preset must not prompt")):
+            ok = reg.execute("write_file", {"file_path": target, "content": "draft"})
+            denied = reg.execute("write_file",
+                                 {"file_path": os.path.join(CWD, "nope.txt"),
+                                  "content": "x"})
+        self.assertTrue(ok["success"], ok.get("error"))
+        read_back = reg.execute("read_file", {"file_path": target})
+        self.assertTrue(read_back["success"], read_back.get("error"))
+        self.assertIn("draft", read_back["output"])
+        self.assertFalse(denied["success"])
+        self.assertIn("[path ACL denied]", denied["error"])
+        self.assertFalse(os.path.exists(os.path.join(CWD, "nope.txt")))
+
+    def test_a_hallucinated_shell_command_is_disabled_by_the_backstop(self):
+        reg = m.ToolRegistry(ctx=self.ctx)
+        with patch.object(m.ToolRegistry, "_prompt_confirm",
+                          side_effect=AssertionError("no prompt for a hidden tool")):
+            result = reg.execute("run_command", {"command": "touch nope.txt"})
+        self.assertFalse(result["success"])
+        self.assertIn("disabled in the scratch preset", result["error"])
+        self.assertFalse(os.path.exists("nope.txt"))
+
+
+class TestScratchRetention(unittest.TestCase):
+    """`/agentic scratch keep` controls end-of-session retention."""
+
+    def setUp(self):
+        self.saved_override = m._scratch_keep_override[0]
+        self.saved_env = os.environ.pop(m.SCRATCH_KEEP_ENV, None)
+        m._scratch_keep_override[0] = None
+
+    def tearDown(self):
+        m._scratch_keep_override[0] = self.saved_override
+        if self.saved_env is not None:
+            os.environ[m.SCRATCH_KEEP_ENV] = self.saved_env
+        else:
+            os.environ.pop(m.SCRATCH_KEEP_ENV, None)
+
+    def test_environment_is_the_default_and_the_override_wins(self):
+        os.environ[m.SCRATCH_KEEP_ENV] = "1"
+        self.assertTrue(m.scratch_keep_requested())
+        m.set_scratch_keep(False)
+        self.assertFalse(m.scratch_keep_requested())
+        m.set_scratch_keep(None)
+        self.assertTrue(m.scratch_keep_requested())
+
+    def test_command_sets_status_and_reset(self):
+        loop = _loop()
+        with contextlib.redirect_stderr(io.StringIO()):
+            loop._handle_agentic_scratch(['/agentic', 'scratch', 'keep', 'on'])
+        self.assertTrue(m.scratch_keep_requested())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            loop._handle_agentic_scratch(['/agentic', 'scratch', 'keep', 'status'])
+        self.assertIn("KEEP (session override)", err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):
+            loop._handle_agentic_scratch(['/agentic', 'scratch', 'keep', 'off'])
+        self.assertFalse(m.scratch_keep_requested())
+        with contextlib.redirect_stderr(io.StringIO()):
+            loop._handle_agentic_scratch(['/agentic', 'scratch', 'keep', 'reset'])
+        self.assertIsNone(m._scratch_keep_override[0])
+
+    def test_cleanup_honours_the_runtime_decision(self):
+        # A real `pid-<n>` leaf, so cleanup also exercises the dead-PID sweep:
+        # the marker is what makes a kept leaf survive the next session.
+        leaf = os.path.join(m.SCRATCH_PARENT, "pid-999999")
+        os.makedirs(leaf, exist_ok=True)
+        with open(os.path.join(leaf, "artifact.bin"), "w") as f:
+            f.write("x")
+        saved_cache = list(m._scratch_root_cache)
+        m._scratch_root_cache[:] = [leaf]
+        try:
+            with patch.object(m, "_pid_alive", side_effect=lambda _pid: False), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                m.set_scratch_keep(True)
+                m._cleanup_scratch_dir()
+            self.assertTrue(os.path.isdir(leaf))
+            self.assertTrue(os.path.exists(
+                os.path.join(leaf, m.SCRATCH_KEEP_MARKER)))
+            # The next session's sweep must not delete what the user kept.
+            with patch.object(m, "_pid_alive", side_effect=lambda _pid: False):
+                m._sweep_dead_scratch_dirs()
+            self.assertTrue(os.path.isdir(leaf))
+            with contextlib.redirect_stderr(io.StringIO()):
+                m.set_scratch_keep(False)
+                m._cleanup_scratch_dir()
+            self.assertFalse(os.path.exists(leaf))
+        finally:
+            m._scratch_root_cache[:] = saved_cache
+            import shutil
+            shutil.rmtree(leaf, ignore_errors=True)
+
+    def test_the_status_line_follows_the_decision(self):
+        loop = _loop()
+        m.set_scratch_keep(True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            loop.run_handle_agentic('/agentic scratch')
+        self.assertIn("KEPT at session exit", err.getvalue())
+        m.set_scratch_keep(False)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            loop.run_handle_agentic('/agentic scratch')
+        self.assertIn("removed at session exit", err.getvalue())
+
+
 class TestRawHomeExplicit(unittest.TestCase):
     def test_explicit_home_requests(self):
         self.assertTrue(m._raw_is_home_explicit("~/notes.txt"))
@@ -2465,6 +2647,7 @@ class TestAgenticPolicy(unittest.TestCase):
              patch("builtins.input", side_effect=AssertionError("input")):
             for preset, mode, plan in (("work", "host", False),
                                        ("read", "host", True),
+                                       ("scratch", "none", False),
                                        ("exec", "bwrap", False),
                                        ("trusted", "host", False)):
                 ctx = self._ctx(preset, mode=mode, auto=(preset == "trusted"),
@@ -2515,6 +2698,26 @@ class TestAgenticPolicy(unittest.TestCase):
         self.assertIn("shell=off", out)
         self.assertIn("plan mode: CWD only", out)
         self.assertIn("(any command)", out)
+
+    def test_scratch_preset_shows_the_only_write_root(self):
+        ctx = self._ctx("scratch", mode="none")
+        loop = self._loop(ctx)
+        sink = io.StringIO()
+        with contextlib.redirect_stderr(sink):
+            loop._handle_agentic_policy()
+        out = sink.getvalue()
+        self.assertIn("preset=scratch", out)
+        self.assertIn("paths=cwd+scratch(write)", out)
+        self.assertIn("shell=off", out)
+        self.assertIn("approve=plan", out)
+        # The project write row is a deny, the scratch row is the only allow.
+        project_row = next(line for line in out.splitlines()
+                           if "write_file" in line and "./out.txt" in line)
+        scratch_row = next(line for line in out.splitlines()
+                           if "write_file" in line and "$TMPDIR/x" in line)
+        self.assertIn("deny", project_row)
+        self.assertIn("allow", scratch_row)
+        self.assertIn("scratch preset", project_row)
 
     def test_policy_reflects_the_session_subset(self):
         ctx = self._ctx("work")
@@ -2803,8 +3006,11 @@ class TestAgenticScratchCommand(unittest.TestCase):
         self.assertIn("Usage: /agentic scratch", err.getvalue())
 
     def test_completion_offers_the_actions(self):
-        self.assertEqual(m.AGENTIC_SECOND_LEVEL['scratch'], ['path', 'list', 'clear'])
+        self.assertEqual(m.AGENTIC_SECOND_LEVEL['scratch'],
+                         ['path', 'list', 'clear', 'keep'])
         self.assertIn('scratch', m.AGENTIC_SUBCOMMANDS)
+        self.assertEqual(m.AGENTIC_THIRD_LEVEL[('scratch', 'keep')],
+                         ['on', 'off', 'status', 'reset'])
 
 
 class TestAclFileTools(unittest.TestCase):
