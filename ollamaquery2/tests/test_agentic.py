@@ -4623,6 +4623,104 @@ class TestToolCallParserExtraction(unittest.TestCase):
         self.assertEqual(len(bare.parse_tool_calls('{"tool": "a", "arguments": {}}')), 1)
 
 
+class TestGeminiThoughtSignatures(unittest.TestCase):
+    """Gemini 4/3 require tool-call thought signatures to be replayed.
+
+    The OpenAI-compatibility layer carries the signature as
+    `tool_calls[].extra_content.google.thought_signature`. The stream
+    accumulator used to rebuild calls from id/type/function only, so the
+    second ReAct step failed with 400 "Function call is missing a
+    thought_signature".
+    """
+
+    def setUp(self):
+        self.ctx = q.CommandContext()
+        self.ctx.backend = "gemini"
+        self.ctx.model = "gemini-4-hydrogen"
+
+    def _payload(self, messages, backend="gemini", model="gemini-4-hydrogen"):
+        return q.RequestBuilder(self.ctx).build_request_payload(
+            messages, model, backend, stream_enabled=True)
+
+    def test_stream_accumulator_keeps_the_signature(self):
+        calls, index = [], {}
+        q.StreamParser._accumulate_stream_tool_calls(calls, index, [{
+            "index": 0, "id": "call_1", "type": "function",
+            "function": {"name": "list_directory", "arguments": '{"path":'}}])
+        q.StreamParser._accumulate_stream_tool_calls(calls, index, [{
+            "index": 0, "function": {"arguments": ' "."}'}}])
+        # Gemini may send the signature in its own trailing delta.
+        q.StreamParser._accumulate_stream_tool_calls(calls, index, [{
+            "index": 0,
+            "extra_content": {"google": {"thought_signature": "sig-A"}}}])
+        done = q.ModelQuery._finalize_stream_tool_calls(None, index)
+        self.assertEqual(done[0]["function"]["arguments"], '{"path": "."}')
+        self.assertEqual(done[0]["extra_content"]["google"]["thought_signature"],
+                         "sig-A")
+
+    def test_full_object_call_keeps_the_signature(self):
+        calls, index = [], {}
+        q.StreamParser._accumulate_stream_tool_calls(calls, index, [{
+            "id": "call_2", "type": "function",
+            "function": {"name": "read_file", "arguments": {"file_path": "a"}},
+            "extra_content": {"google": {"thought_signature": "sig-B"}}}])
+        self.assertEqual(calls[0]["extra_content"]["google"]["thought_signature"],
+                         "sig-B")
+
+    def test_append_messages_replays_the_signature(self):
+        tool_calls = [{
+            "id": "call_1", "type": "function",
+            "function": {"name": "list_directory", "arguments": "{}"},
+            "extra_content": {"google": {"thought_signature": "sig-A"}}}]
+        messages = []
+        q.ToolExecution(self.ctx, None, None).append_messages(
+            messages, "", tool_calls,
+            [{"tool": "list_directory", "arguments": {}}],
+            ["ok"], ["ok"], True)
+        self.assertEqual(messages[0]["tool_calls"][0]["extra_content"]
+                         ["google"]["thought_signature"], "sig-A")
+        self.assertEqual(messages[1]["role"], "tool")
+
+    def test_payload_keeps_a_real_signature(self):
+        messages = [{"role": "assistant", "content": "", "tool_calls": [{
+            "id": "a", "type": "function",
+            "function": {"name": "x", "arguments": "{}"},
+            "extra_content": {"google": {"thought_signature": "sig-real"}}}]}]
+        payload = self._payload(messages)
+        self.assertEqual(payload["messages"][0]["tool_calls"][0]
+                         ["extra_content"]["google"]["thought_signature"],
+                         "sig-real")
+
+    def test_missing_signature_gets_the_dummy_on_the_first_call_only(self):
+        legacy = [{"role": "assistant", "content": "", "tool_calls": [
+            {"id": "a", "type": "function",
+             "function": {"name": "x", "arguments": "{}"}},
+            {"id": "b", "type": "function",
+             "function": {"name": "y", "arguments": "{}"}}]}]
+        payload = self._payload(legacy)
+        sent = payload["messages"][0]["tool_calls"]
+        self.assertEqual(sent[0]["extra_content"]["google"]["thought_signature"],
+                         q.GEMINI_DUMMY_THOUGHT_SIGNATURE)
+        self.assertNotIn("extra_content", sent[1])
+        # The stored history is not rewritten with the fallback.
+        self.assertNotIn("extra_content", legacy[0]["tool_calls"][0])
+
+    def test_other_backends_are_untouched(self):
+        legacy = [{"role": "assistant", "content": "", "tool_calls": [
+            {"id": "a", "type": "function",
+             "function": {"name": "x", "arguments": "{}"}}]}]
+        payload = self._payload(legacy, backend="llamacpp", model="qwen3:8b")
+        self.assertNotIn("extra_content", payload["messages"][0]["tool_calls"][0])
+
+    def test_gemini_25_does_not_get_a_dummy(self):
+        """2.x accept unsigned calls; only 4/3 mandate a signature."""
+        legacy = [{"role": "assistant", "content": "", "tool_calls": [
+            {"id": "a", "type": "function",
+             "function": {"name": "x", "arguments": "{}"}}]}]
+        payload = self._payload(legacy, model="gemini-2.5-flash")
+        self.assertNotIn("extra_content", payload["messages"][0]["tool_calls"][0])
+
+
 class TestNormalizeToolJson(unittest.TestCase):
     """Test _normalize_tool_json with various formats."""
     def setUp(self):

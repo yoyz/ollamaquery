@@ -942,6 +942,74 @@ class TestMultilineInput(unittest.TestCase):
                         'Trailing backslash should indicate continuation')
 
 
+class TestLiteralBlockPaste(unittest.TestCase):
+    """A `\"\"\"` block is pasted text: its `!` lines must never run as commands.
+
+    Regression: `git push` prints ` ! [rejected] main -> main (non-fast-forward)`.
+    Pasting that output into a `\"\"\"` block made `_process_command_lines` execute
+    it as a shell command and raise a `[Shell approval]` prompt (the `->` even
+    parsed as a redirect: "non-fast-forward needs approval"). The block
+    delimiters are consumed by `gather_user_input`, so the text itself has to
+    carry the literal fact down to `process_inline_commands`.
+    """
+
+    GIT_LOG = (
+        "To github.com:foo/bar.git\n"
+        " ! [rejected]        main -> main (non-fast-forward)\n"
+        "error: failed to push some refs"
+    )
+
+    def _gather(self, lines):
+        with patch('builtins.input', side_effect=list(lines)):
+            return q.gather_user_input("p")
+
+    def test_triple_quote_block_is_marked_literal(self):
+        out = self._gather(['"""', "line1", "! [rejected] x", '"""'])
+        self.assertEqual(out, "line1\n! [rejected] x")
+        self.assertTrue(getattr(out, 'literal_block', False))
+
+    def test_plain_line_is_not_marked_literal(self):
+        out = self._gather(["!echo hi"])
+        self.assertFalse(getattr(out, 'literal_block', False))
+
+    def test_recalled_multiline_buffer_is_marked_literal(self):
+        # readline restores a whole block (or Ctrl+J lines) as one buffer.
+        out = self._gather(["line1\n! [rejected] x"])
+        self.assertTrue(getattr(out, 'literal_block', False))
+
+    def test_pasted_git_push_rejection_not_executed(self):
+        block = self._gather(['"""'] + self.GIT_LOG.splitlines() + ['"""'])
+        with patch.object(q, 'execute_os_command') as run, \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            out = q.process_inline_commands(block)
+        run.assert_not_called()
+        self.assertIn("! [rejected]", out)
+        self.assertIn("error: failed to push some refs", out)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_plain_shell_line_still_executes(self):
+        with patch.object(q, 'execute_os_command', return_value="[ran]"):
+            out = q.process_inline_commands("!echo hi")
+        self.assertEqual(out, "[ran]")
+
+    def test_inline_triple_quote_delimiters_in_text_stay_literal(self):
+        # A `"""` written inside a single-line input toggles the same rule.
+        text = '"""\n!echo hi\n"""'
+        with patch.object(q, 'execute_os_command') as run:
+            out = q.process_inline_commands(text)
+        run.assert_not_called()
+        self.assertIn("!echo hi", out)
+
+    def test_escape_keeps_the_literal_marker(self):
+        # `/command` escape inside a block rewrites the string; the marker
+        # must survive so later `!` lines are still text.
+        block = q._LiteralBlockInput('/save x\n! [rejected] x')
+        escaped = q.unescape_command_line(block)
+        carried = q._carry_literal_block(block, escaped)
+        self.assertTrue(escaped.startswith('/save x'))
+        self.assertTrue(getattr(carried, 'literal_block', False))
+
+
 # ============================================================================
 # 6.  Command Handling
 # ============================================================================

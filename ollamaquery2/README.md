@@ -75,7 +75,7 @@ spawnshell are disabled when unavailable.
 ### Core
 - Streaming responses with real-time token output
 - Thinking/reasoning display (Detects `<think>` tags, `reasoning_content`, `reasoning` fields)
-- Multiline input via `"""` blocks
+- Multiline input via `"""` blocks (pasted text is literal: a `!` line is not executed)
 - Tab completion (commands, models, file paths)
 - Context bar showing live token usage
 - Per-query stats (tokens, TPS, context usage)
@@ -83,7 +83,7 @@ spawnshell are disabled when unavailable.
 - `NO_COLOR` env var support
 
 ### Inline Commands
-- `! command` — Execute shell command, feed output to LLM
+- `! command` — Execute shell command, feed output to LLM (kept literal inside a `"""` block)
 - `/curl url` — Fetch URL content into context
 - `@filepath` — Include file content mid-sentence
 

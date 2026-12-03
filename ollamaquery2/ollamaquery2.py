@@ -924,14 +924,30 @@ def _is_definitive_network_failure(exc: BaseException) -> bool:
     return False
 
 
+# 4xx that are transient rather than definitive: 429 is a rate limit and the
+# provider says when to retry; 408/425 are request timeout / too early.
+RETRYABLE_HTTP_CLIENT_CODES = frozenset({408, 425, 429})
+
+# A quota can ask for minutes or hours; waiting that long inside one chat turn
+# is worse than surfacing the error. Re-attempt after this cap, then give up.
+RETRY_AFTER_MAX_SECONDS = 60.0
+
+
 def _request_with_retry(req: Request, max_retries: int = 3, delay: float = 1,
                         timeout: float = 120, opener: Optional[object] = None,
+                        max_retry_after: Optional[float] = None,
                         **kwargs: dict) -> object:
     """Open URL with retry on transient network errors.
 
-    Retries on URLError, HTTPError (5xx only), ConnectionError, TimeoutError,
-    and OSError. Does NOT retry HTTP 4xx client errors, a connection refusal or
-    an unresolvable host (`_is_definitive_network_failure`).
+    Retries on URLError, HTTPError 5xx, ConnectionError, TimeoutError, and
+    OSError. Does NOT retry 4xx client errors (auth, bad payload, not found), a
+    connection refusal or an unresolvable host
+    (`_is_definitive_network_failure`).
+
+    A 429 is retried only when the caller opts in with `max_retry_after`
+    (the chat/agentic paths do; startup probes and token counters do not, so a
+    quota cannot stall them). The wait comes from the `Retry-After` header or a
+    "retry in 44.9s" hint in the body, capped at that value.
 
     Args:
         req: URL string or Request object to pass to urlopen
@@ -940,13 +956,15 @@ def _request_with_retry(req: Request, max_retries: int = 3, delay: float = 1,
         timeout: Socket timeout in seconds for urlopen (default 120)
         opener: Optional OpenerDirector; its `.open` replaces `urlopen`
             (the fetch_url SSRF guard passes its guarded opener here).
+        max_retry_after: Opt-in cap (seconds) for a 429 wait. None (default)
+            treats 429 as a definitive client error, which keeps probes fast.
         **kwargs: Additional arguments passed to urlopen (e.g. timeout)
 
     Returns:
         Same as urlopen(req, **kwargs)
 
     Raises:
-        HTTPError: For 4xx errors or if all retries exhausted
+        HTTPError: For definitive 4xx errors or if all retries exhausted
         URLError: If all retries exhausted
     """
     max_retries = max(1, max_retries)
@@ -957,23 +975,35 @@ def _request_with_retry(req: Request, max_retries: int = 3, delay: float = 1,
         except (URLError, HTTPError, ConnectionResetError, ConnectionError, TimeoutError, OSError) as e:
             if _is_ssrf_refusal(e):
                 raise  # SSRF guard refusal: final, no retry, no noise
-            client_error = isinstance(e, HTTPError) and e.code < 500
+            retryable_client = (isinstance(e, HTTPError)
+                                and e.code in RETRYABLE_HTTP_CLIENT_CODES
+                                and max_retry_after is not None)
+            client_error = (isinstance(e, HTTPError) and e.code < 500
+                            and not retryable_client)
             definitive = _is_definitive_network_failure(e)
-            # An HTTPError is a file-like response: closing it here keeps the
-            # socket/body from surviving until GC (callers only read .code and
-            # .headers once it has been re-raised).
+            # An HTTPError is a file-like response: capture the provider's
+            # explanation first (it is the only actionable part of a 4xx), then
+            # close it so the socket/body does not survive until GC.
+            _attach_http_error_body(e)
             _close_http_error(e)
             if client_error:
-                raise  # Don't retry 4xx client errors
+                raise  # Don't retry definitive 4xx client errors
             if definitive:
                 raise  # Nothing listens on that port / the name does not resolve
+            hint = _retry_after_seconds(e) if retryable_client else 0.0
+            if retryable_client and hint > float(max_retry_after):
+                # The quota window is longer than this caller is willing to
+                # wait (a daily quota says "retry in 22h"): sleeping the cap
+                # and retrying cannot succeed. Surface the full error now.
+                raise
             if attempt < max_retries:
+                wait = max(delay, hint) if retryable_client else delay
                 sys.stderr.write(
                     colorize(f"\n[RETRY] Request failed ({e}), "
-                             f"retrying in {delay}s (next attempt {attempt + 1}/{max_retries})\n",
+                             f"retrying in {wait:.1f}s (next attempt {attempt + 1}/{max_retries})\n",
                              'warning')
                 )
-                time.sleep(delay)
+                time.sleep(wait)
                 continue
             sys.stderr.write(
                 colorize(f"\n[RETRY] Request failed ({e}); "
@@ -999,6 +1029,76 @@ def _close_http_error(exc: BaseException) -> None:
             close()
         except OSError:
             pass
+
+
+HTTP_ERROR_BODY_MAX_BYTES = 2000
+
+
+def _attach_http_error_body(exc: BaseException) -> None:
+    """Keep a bounded copy of an HTTPError body on the exception.
+
+    `str(HTTPError)` only says "HTTP Error 400: Bad Request"; the provider's
+    actual explanation ("Invalid JSON payload received. Unknown name 'top_k'…"
+    for Gemini, or an OpenAI `error.message`) lives in the body. The retry
+    wrapper closes the body (ResourceWarnings), so it must be read before the
+    close or it is lost. A body read must never mask the original failure.
+
+    Args:
+        exc: The exception raised by `urlopen` (ignored unless HTTPError).
+    """
+    if not isinstance(exc, HTTPError) or getattr(exc, "api_body", ""):
+        return
+    try:
+        raw, _truncated = _bounded_read(exc, HTTP_ERROR_BODY_MAX_BYTES)
+        text = raw.strip() if isinstance(raw, str) else raw.decode("utf-8", "replace").strip()
+    except (OSError, ValueError):
+        return
+    if text:
+        try:
+            exc.api_body = text
+        except AttributeError:
+            pass
+
+
+def _retry_after_seconds(exc: BaseException) -> float:
+    """Return the server-requested retry delay for a rate limit (0 if absent).
+
+    Prefers the `Retry-After` header (seconds); falls back to the hint Gemini
+    puts in the error body, which can be plain seconds ("retry in 44.9s") or a
+    long duration ("retry in 22h33m9.5s" for a daily quota). The caller decides
+    whether the hint is short enough to wait for.
+
+    Args:
+        exc: The HTTPError (its body must have been captured already).
+
+    Returns:
+        Seconds to wait (may be hours), or 0 when the server gave no hint.
+    """
+    headers = getattr(exc, "headers", None)
+    value = None
+    if headers is not None:
+        try:
+            value = headers.get("Retry-After")
+        except AttributeError:
+            value = None
+    seconds = None
+    if value:
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            seconds = None
+    if seconds is None:
+        body = getattr(exc, "api_body", "") or ""
+        match = re.search(
+            r"retry in (?:(\d+)h)?(?:(\d+)m)?([0-9]+(?:\.[0-9]+)?)s",
+            body, re.IGNORECASE)
+        if match:
+            hours = int(match.group(1) or 0)
+            minutes = int(match.group(2) or 0)
+            seconds = hours * 3600 + minutes * 60 + float(match.group(3))
+    if seconds is None:
+        return 0.0
+    return max(0.0, seconds)
 
 
 def _bounded_read(source: object, limit: int) -> tuple:
@@ -2802,6 +2902,10 @@ class CommandContext:
             for tc in msg["tool_calls"]:
                 fn = tc.get("function", {})
                 tc_text = f"{tc.get('id', '')} {fn.get('name', '')} {fn.get('arguments', '')}"
+                if tc.get("extra_content"):
+                    # Gemini thought signatures (and other provider metadata)
+                    # are replayed on every request, so they consume context.
+                    tc_text += f" {json.dumps(tc['extra_content'], sort_keys=True)}"
                 tokens += self.tokenize(tc_text)
         if isinstance(msg.get("images"), list):
             tokens += len(msg["images"]) * 1024
@@ -2839,6 +2943,8 @@ class CommandContext:
                     for tc in msg["tool_calls"]:
                         fn = tc.get("function", {})
                         tc_text = f"{tc.get('id', '')} {fn.get('name', '')} {fn.get('arguments', '')}"
+                        if tc.get("extra_content"):
+                            tc_text += f" {json.dumps(tc['extra_content'], sort_keys=True)}"
                         total += self.estimate_tokens(tc_text)
                 total += image_count * 1024
                 total += 2
@@ -4633,8 +4739,12 @@ MODEL_INFERENCE_PARAMS_REGISTRY = {
         "repeat_penalty": 1.0,
     },
     "gemini": {
-        # Lower temperature for deterministic tool calling; top_k helps
-        # reduce wandering during JSON generation.
+        # Lower temperature for deterministic tool calling. top_k is kept for a
+        # Gemini model served by a local backend (llama.cpp accepts it); the
+        # cloud Gemini OpenAI-compatibility endpoint drops it, because `top_k`
+        # is not in the OpenAI schema and it rejects the whole request
+        # (400 "Unknown name 'top_k'"). See
+        # RequestBuilder._apply_backend_inference_params.
         "temperature": 0.4,
         "top_p": 0.95,
         "top_k": 40,
@@ -4778,6 +4888,42 @@ def _extract_error_text(obj: object, depth: int = 0) -> str:
     if isinstance(obj, list):
         return " ".join(_extract_error_text(item, depth + 1) for item in obj)
     return str(obj)
+
+
+def http_error_message(exc: BaseException, limit: int = 600) -> str:
+    """Render an exception for display, adding the HTTP error body when present.
+
+    `str(HTTPError)` stops at the status line ("HTTP Error 400: Bad Request"),
+    which hides the only actionable part — the provider's message. Gemini's
+    OpenAI-compatible endpoint, for example, answers a bad payload with
+    `{"error": {"message": "Invalid JSON payload received. Unknown name
+    'top_k': Cannot find field."}}`. The body is captured by
+    `_attach_http_error_body()` before the retry wrapper closes it.
+
+    Args:
+        exc: Any exception (non-HTTP ones are rendered unchanged).
+        limit: Maximum length of the extracted detail.
+
+    Returns:
+        "HTTP Error N: … — <detail>", or just the exception text when there is
+        no body.
+    """
+    text = str(exc)
+    body = getattr(exc, "api_body", "") or ""
+    if not body:
+        return text
+    detail = ""
+    if body.lstrip().startswith(("{", "[")):
+        try:
+            detail = _extract_error_text(json.loads(body))
+        except (ValueError, TypeError):
+            detail = ""
+    if not detail:
+        detail = body
+    detail = " ".join(detail.split())
+    if len(detail) > limit:
+        detail = detail[:limit].rstrip() + "…"
+    return f"{text} — {detail}" if detail else text
 
 
 def check_vision_error(response: dict) -> bool:
@@ -16578,6 +16724,17 @@ def debug_log(debug_mgr: 'DebugManager', category: str, level: int, message: str
 # ============= REQUEST BUILDER (outbound payload shaping) ====================
 # ============================================================================
 
+# Gemini 4/3 require the thought signature returned with a function call to be
+# replayed on the next request; the OpenAI-compatibility layer carries it as
+# `tool_calls[].extra_content.google.thought_signature`. A call that never
+# received one (inline-parsed session, salvaged partial call, history written
+# by an older build) is replayed with this documented dummy so validation is
+# skipped instead of failing the whole step. Google's FAQ names both accepted
+# values; this is the explicit one.
+# https://ai.google.dev/gemini-api/docs/thought-signatures#faqs
+GEMINI_DUMMY_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+
+
 class RequestBuilder:
     """Builds the outbound request for a query: payload, URL (and image/tools wiring).
 
@@ -16647,6 +16804,91 @@ class RequestBuilder:
             messages[idx]["content"] = content_parts
 
     @staticmethod
+    def _tool_call_signature(tool_call: object) -> str:
+        """Return a tool call's Gemini thought signature, or '' when absent."""
+        if not isinstance(tool_call, dict):
+            return ""
+        extra = tool_call.get("extra_content")
+        if not isinstance(extra, dict):
+            return ""
+        google = extra.get("google")
+        if not isinstance(google, dict):
+            return ""
+        return str(google.get("thought_signature") or "")
+
+    @staticmethod
+    def _requires_gemini_thought_signature(model: str) -> bool:
+        """Whether this Gemini family mandates signatures on function calls.
+
+        Gemini 4/3 enforce it (400 otherwise); Gemini 2.x accept a signature
+        when the model sent one but do not require it, so a legacy call
+        without one is left alone rather than gaining a dummy that family
+        never asked for. Unknown/new families are treated conservatively
+        (the requirement applies), matching the direction Google is moving.
+        """
+        lower = (model or "").lower()
+        return not ("gemini-2" in lower or "gemini-1" in lower)
+
+    @staticmethod
+    def _with_gemini_thought_signatures(messages: list[Message],
+                                        model: str) -> list[Message]:
+        """Replay Gemini thought signatures, or a documented dummy, on tool calls.
+
+        Gemini 4/3 return `extra_content.google.thought_signature` with the
+        first function call of each step and reject the next request with 400
+        "Function call is missing a thought_signature" when it is not passed
+        back. The real value is preserved verbatim from the response (any
+        Gemini family, since a 2.x model may send one too). A step that
+        carries no signature at all (an inline-parsed call, a salvaged
+        partial call, or history written by an older build) gets the dummy on
+        its first call only — and only for a family that requires it (4/3),
+        matching the rule that parallel calls after the first carry none.
+
+        The stored history is not mutated: only a message that needs the
+        fallback is shallow-copied with a rebuilt tool-call list.
+
+        Args:
+            messages: The outbound message list.
+            model: Active model name (2.x accepts unsigned calls).
+
+        Returns:
+            The same list when every replayed call already has a signature,
+            else a new list with the fallback signatures added.
+        """
+        changed = False
+        out = []
+        for msg in messages:
+            calls = msg.get("tool_calls") if isinstance(msg, dict) else None
+            if (not isinstance(calls, list) or not calls
+                    or msg.get("role") != "assistant"):
+                out.append(msg)
+                continue
+            if any(RequestBuilder._tool_call_signature(tc) for tc in calls):
+                # Keep the provider's own placement: the first call carries the
+                # signature and the parallel followers carry none.
+                out.append(msg)
+                continue
+            if not RequestBuilder._requires_gemini_thought_signature(model):
+                out.append(msg)
+                continue
+            first = calls[0]
+            if not isinstance(first, dict):
+                out.append(msg)
+                continue
+            first = dict(first)
+            extra = dict(first.get("extra_content") or {})
+            google = dict(extra.get("google") or {})
+            google["thought_signature"] = GEMINI_DUMMY_THOUGHT_SIGNATURE
+            extra["google"] = google
+            first["extra_content"] = extra
+            new_calls = [first] + list(calls[1:])
+            msg = dict(msg)
+            msg["tool_calls"] = new_calls
+            changed = True
+            out.append(msg)
+        return out if changed else messages
+
+    @staticmethod
     def _apply_backend_inference_params(payload: dict, backend: str, kwargs: dict) -> None:
         """Copy the backend-supported inference params from kwargs into the payload.
 
@@ -16663,7 +16905,14 @@ class RequestBuilder:
         elif backend == "lmstudio":
             params = ["temperature", "top_p", "presence_penalty", "repeat_penalty"]
         elif backend in ("gemini", "opencodezen", "opencodego"):
-            params = ["temperature", "top_p", "top_k"]
+            # Cloud OpenAI-compatible endpoints accept the standard OpenAI
+            # sampling parameters only. `top_k` is NOT part of the OpenAI
+            # schema (it is native Gemini `topK` / llama.cpp / vLLM), and
+            # Gemini's compatibility layer rejects the whole request with
+            # 400 "Invalid JSON payload received. Unknown name 'top_k'".
+            # The "gemini" registry entry still carries top_k for a Gemini
+            # model served by a local backend; the backend decides here.
+            params = ["temperature", "top_p"]
         elif backend in ("mistral", "deepseek"):
             params = ["temperature", "top_p"]
         else:
@@ -16874,6 +17123,10 @@ class RequestBuilder:
         Returns:
             The JSON payload dict.
         """
+        if backend == "gemini":
+            # Gemini 4/3 reject a replayed function call without its thought
+            # signature; preserve the real one or add the documented dummy.
+            messages = self._with_gemini_thought_signatures(messages, model)
         self._inject_images_into_messages(messages, kwargs.get('images'), backend)
 
         if kwargs.get('apply_output_cap'):
@@ -17350,6 +17603,20 @@ class StreamParser:
             yield decoded
 
     @staticmethod
+    def _merge_tool_call_extras(target: dict, source: dict) -> None:
+        """Keep provider metadata on a normalized tool call.
+
+        Gemini 4/3 return `extra_content.google.thought_signature` with the
+        first function call of each step and reject the next request
+        ("Function call is missing a thought_signature") unless it is replayed
+        exactly. The normalizer rebuilds calls from id/type/function, so any
+        metadata not copied here is silently lost.
+        """
+        extra = source.get("extra_content")
+        if extra:
+            target["extra_content"] = extra
+
+    @staticmethod
     def _accumulate_stream_tool_calls(tool_calls: list[ToolCall], tool_call_index: dict, new_calls: list) -> None:
         """Merge incremental tool-call chunks into `tool_calls` and `tool_call_index`.
 
@@ -17360,21 +17627,12 @@ class StreamParser:
 
         Handles both OpenAI-compatible deltas (arguments accumulate as strings, keyed by
         `index`) and Ollama full-object tool calls (no `index`, arguments already a dict).
+        Provider metadata (`extra_content`, e.g. Gemini thought signatures) is
+        preserved verbatim, including when it arrives in a later delta.
         """
         for tc in new_calls:
             if "index" not in tc:
-                tool_calls.append({
-                    "id": tc.get("id", ""),
-                    "type": tc.get("type", "function"),
-                    "function": {
-                        "name": tc.get("function", {}).get("name", ""),
-                        "arguments": tc.get("function", {}).get("arguments", ""),
-                    }
-                })
-                continue
-            idx = tc.get("index", 0)
-            if idx not in tool_call_index:
-                tool_call_index[idx] = {
+                entry = {
                     "id": tc.get("id", ""),
                     "type": tc.get("type", "function"),
                     "function": {
@@ -17382,6 +17640,21 @@ class StreamParser:
                         "arguments": tc.get("function", {}).get("arguments", ""),
                     }
                 }
+                StreamParser._merge_tool_call_extras(entry, tc)
+                tool_calls.append(entry)
+                continue
+            idx = tc.get("index", 0)
+            if idx not in tool_call_index:
+                entry = {
+                    "id": tc.get("id", ""),
+                    "type": tc.get("type", "function"),
+                    "function": {
+                        "name": tc.get("function", {}).get("name", ""),
+                        "arguments": tc.get("function", {}).get("arguments", ""),
+                    }
+                }
+                StreamParser._merge_tool_call_extras(entry, tc)
+                tool_call_index[idx] = entry
             else:
                 existing = tool_call_index[idx]
                 if tc.get("id"):
@@ -17391,6 +17664,8 @@ class StreamParser:
                     existing["function"]["name"] = fn_delta["name"]
                 if "arguments" in fn_delta and fn_delta["arguments"]:
                     existing["function"]["arguments"] += fn_delta["arguments"]
+                # A signature can trail the arguments in its own delta.
+                StreamParser._merge_tool_call_extras(existing, tc)
 
     def _synthesize_sync_response(self, content: str, thinking: str, tool_calls: list[ToolCall], usage: dict) -> dict:
         """Build a non-streaming-shaped response dict from aggregated stream chunks.
@@ -17512,7 +17787,8 @@ class StreamParser:
         stream_info = {"parsed_lines": 0, "bad_lines": 0, "saw_final": False,
                        "finish_reason": "", "complete": False}
         try:
-            with _request_with_retry(req, timeout=socket_timeout) as response:
+            with _request_with_retry(req, timeout=socket_timeout,
+                                     max_retry_after=RETRY_AFTER_MAX_SECONDS) as response:
                 if cancel is not None and hasattr(response, 'close'):
                     # Expose a close callback so a ^C (or timeout retry) on the
                     # calling thread can abort this blocked stream read promptly.
@@ -17561,10 +17837,11 @@ class StreamParser:
                 # User aborted (^C) or a timeout retry superseded this request —
                 # return quietly instead of spamming an error line.
                 return None
-            sys.stderr.write(colorize(f"[ERROR] {backend} sync stream failed: {e}\n", 'error'))
-            stream_info["error"] = str(e)
+            err_text = http_error_message(e)
+            sys.stderr.write(colorize(f"[ERROR] {backend} sync stream failed: {err_text}\n", 'error'))
+            stream_info["error"] = err_text
             self._publish_stream_info(stream_info, stream_info_out)
-            return {"error": {"message": str(e), "type": type(e).__name__}}
+            return {"error": {"message": err_text, "type": type(e).__name__}}
         self._publish_stream_info(stream_info, stream_info_out)
         return full_content, full_thinking, tool_calls, tool_call_index, usage
 
@@ -18011,10 +18288,11 @@ class ModelQuery:
             req = Request(url, data=data, headers=self._get_headers())
             self._debug_request(url, payload)
 
-            with _request_with_retry(req) as response:
+            with _request_with_retry(req, max_retry_after=RETRY_AFTER_MAX_SECONDS) as response:
                 return json.loads(response.read().decode('utf-8'))
         except Exception as e:
-            msg = f"[ERROR] Sync query failed: {e}"
+            err_text = http_error_message(e)
+            msg = f"[ERROR] Sync query failed: {err_text}"
             if isinstance(e, HTTPError) and e.code == 403:
                 if self.backend in CLOUD_BACKENDS:
                     env_hint = CLOUD_API_KEY_ENV
@@ -18024,7 +18302,7 @@ class ModelQuery:
                 elif ":cloud" in model:
                     msg += "\n[HINT] Cloud models require authentication. Check your Ollama cloud API key or pull a local model instead."
             sys.stderr.write(colorize(msg, 'error'))
-            return {"error": {"message": str(e), "type": type(e).__name__}}
+            return {"error": {"message": err_text, "type": type(e).__name__}}
 
     def query_sync_stream(self, messages: list[Message], model: str, stream_enabled: bool = True, **kwargs: dict) -> dict:
         """Streaming variant of `query_sync` that aggregates chunks into a single dict.
@@ -18079,14 +18357,16 @@ class ModelQuery:
 
         for idx in sorted(tool_call_index):
             tc = tool_call_index[idx]
-            tool_calls.append({
+            entry = {
                 "id": tc["id"],
                 "type": tc["type"],
                 "function": {
                     "name": tc["function"]["name"],
                     "arguments": tc["function"]["arguments"],
                 }
-            })
+            }
+            StreamParser._merge_tool_call_extras(entry, tc)
+            tool_calls.append(entry)
 
         if usage_out is not None and isinstance(usage_out, list):
             usage_out.append(usage)
@@ -18154,14 +18434,16 @@ class ModelQuery:
         stream_tool_calls = []
         for idx in sorted(stream_tool_call_index):
             tc = stream_tool_call_index[idx]
-            stream_tool_calls.append({
+            entry = {
                 "id": tc["id"],
                 "type": tc["type"],
                 "function": {
                     "name": tc["function"]["name"],
                     "arguments": tc["function"]["arguments"],
                 }
-            })
+            }
+            StreamParser._merge_tool_call_extras(entry, tc)
+            stream_tool_calls.append(entry)
         return stream_tool_calls
 
     @staticmethod
@@ -18177,7 +18459,7 @@ class ModelQuery:
 
         Adds backend-specific authentication hints for 403 responses.
         """
-        msg = f"\n[ERROR] {backend} streaming failed: {e}"
+        msg = f"\n[ERROR] {backend} streaming failed: {http_error_message(e)}"
         if isinstance(e, HTTPError) and e.code == 403:
             if backend in CLOUD_BACKENDS:
                 env_hint = CLOUD_API_KEY_ENV
@@ -18291,7 +18573,7 @@ class ModelQuery:
         published = False
 
         try:
-            with _request_with_retry(req) as response:
+            with _request_with_retry(req, max_retry_after=RETRY_AFTER_MAX_SECONDS) as response:
                 for raw_line in self._iter_stream_lines(response, backend):
                     try:
                         chunk = json.loads(raw_line)
@@ -18369,7 +18651,7 @@ class ModelQuery:
 
         except Exception as e:
             sys.stderr.write(colorize(f"{self._stream_error_detail(e, backend, model)}\n", 'error'))
-            stream_info["error"] = str(e)
+            stream_info["error"] = http_error_message(e)
             if not published:
                 # Nothing is claimed about a stream whose facts were never
                 # published: `complete` stays False and the error is visible to
@@ -19101,12 +19383,45 @@ def _stop_sigcont_watchdog(watchdog: 'Optional[threading.Thread]',
     _restore_sigcont_mask(old_mask)
 
 
+class _LiteralBlockInput(str):
+    """User text entered as a `\"\"\"` block: a `!` line is text, never a command.
+
+    The block delimiters are consumed by `gather_user_input`, so by the time the
+    text reaches `process_inline_commands` nothing distinguishes a pasted log
+    from a typed command list. `git push` prints
+    ` ! [rejected] main -> main (non-fast-forward)`; pasted into a block, that
+    line used to run as a shell command and raise a `[Shell approval]` prompt.
+    A `str` subclass carries the one bit of provenance without changing the
+    `Optional[str]` contract (history, dispatch and message content all keep
+    working as plain strings). `literal_block` is read by
+    `process_inline_commands` / `_process_command_lines`.
+    """
+
+    literal_block = True
+
+
+def _carry_literal_block(original: str, text: str) -> str:
+    """Keep the `\"\"\"` literal marker when input is rewritten (e.g. `//` escape).
+
+    Args:
+        original: The input as returned by `gather_user_input`.
+        text: The rewritten line (unescaped, or unchanged).
+
+    Returns:
+        `text`, still marked as a literal block when `original` was one.
+    """
+    if isinstance(original, _LiteralBlockInput) and not isinstance(text, _LiteralBlockInput):
+        return _LiteralBlockInput(text)
+    return text
+
+
 def gather_user_input(prompt_prefix: str, show_multiline: bool = True) -> Optional[str]:
     """
     Gather user input with multiline support.
 
     Supports triple-quote (`\"\"\"`) block entry and backslash (`\\`) line
-    continuation. Recalling a previously-submitted multiline block with the
+    continuation. A block is pasted text: inline `!command` lines are not executed.
+    Recalling a previously-submitted multiline block with the
     up/down keys restores it as a native readline multi-line buffer: Left/Right
     move across the whole block, editing keys work as in bash, Ctrl+J (or
     Alt+Enter) inserts a new line, and Enter sends it. Returns the entered text,
@@ -19146,7 +19461,8 @@ def gather_user_input(prompt_prefix: str, show_multiline: bool = True) -> Option
                                                   in_read=in_read)
                     if lines is None:
                         return None  # Escape out of multiline without quitting
-                    return _finish_multiline_entry(lines)
+                    # A block is pasted text: its `!` lines must stay text.
+                    return _LiteralBlockInput(_finish_multiline_entry(lines))
 
                 # 2. Handle \ Line Continuation
                 if line.endswith('\\'):
@@ -19161,8 +19477,9 @@ def gather_user_input(prompt_prefix: str, show_multiline: bool = True) -> Option
                         return None
                     return _finish_multiline_entry(lines + tail)
 
-                # 3. Standard Single Line
-                return line
+                # 3. Standard Single Line (a recalled block/Ctrl+J buffer is
+                # pasted text too, so it keeps the literal contract)
+                return _LiteralBlockInput(line) if '\n' in line else line
 
             except KeyboardInterrupt:
                 ctrl_c_count += 1
@@ -19299,17 +19616,20 @@ def _process_file_inclusions(text: str) -> str:
     return inclusions
 
 
-def _process_command_lines(text: str) -> list:
+def _process_command_lines(text: str, literal: bool = False) -> list:
     """Process lines starting with ! (shell) or /curl (URL fetch).
 
     Args:
         text: The input text (may contain multiple lines).
+        literal: Start inside a literal block, so `!` lines stay text. Set for
+            input that came from a `\"\"\"` block (the delimiters are already
+            gone by then, so the fact has to travel in from the caller).
 
     Returns:
         List of processed lines (shell output / fetched content substituted).
     """
     processed = []
-    in_literal_block = False
+    in_literal_block = bool(literal)
     for line in text.split('\n'):
         stripped = line.lstrip()
 
@@ -19364,7 +19684,8 @@ def process_inline_commands(full_input: str) -> str:
         The input with shell outputs, fetched content, and @-file content appended.
     """
     file_inclusions = _process_file_inclusions(full_input)
-    processed_lines = _process_command_lines(full_input)
+    literal_block = bool(getattr(full_input, "literal_block", False))
+    processed_lines = _process_command_lines(full_input, literal=literal_block)
     final_output = "\n".join(processed_lines)
     if file_inclusions:
         final_output += "\n" + "".join(file_inclusions)
@@ -22696,15 +23017,18 @@ class AgenticRunner:
         host._persist_agentic_history(state.messages, state.seed_len, compact=True)
 
         if state.api_error:
-            # Backend unreachable (connection refused, 5xx, ...). Do NOT re-query
-            # a dead endpoint for a final answer — the finalize path would launch
-            # a second doomed streaming request (another 3 retries) and print a
-            # misleading "[Agentic: no answer produced]". No final answer is
-            # merged, so repeated attempts while the server is down don't
-            # pollute the context.
+            # The step failed (connection refused, 5xx, or a 4xx such as a
+            # payload the provider rejected — the message names which). Do NOT
+            # re-query for a final answer: a dead endpoint would cost another 3
+            # retries and a rejected payload would fail the same way, while the
+            # old wording ("Backend unreachable") misdiagnosed every 400. The
+            # completed tool turns were already merged by
+            # `_persist_agentic_history` above — only the final answer is
+            # missing — so the next turn can continue from the tool results
+            # instead of redoing them.
             print(colorize(
-                f"\n[Agentic] Backend unreachable ({state.api_error}). "
-                "Aborted without a final answer; conversation history untouched.",
+                f"\n[Agentic] Step failed ({state.api_error}). "
+                "Aborted without a final answer; completed tool turns were kept.",
                 'warning'), file=sys.stderr)
         else:
             if state.iteration >= state.max_iterations and not state.final_answer:
@@ -23817,7 +24141,7 @@ class ChatLoop:
                 # text can never run as a command.
                 escaped_line = unescape_command_line(full_input)
                 if escaped_line != full_input:
-                    self.run_process_query(escaped_line)
+                    self.run_process_query(_carry_literal_block(full_input, escaped_line))
                     continue
 
                 dispatched = self._dispatch_command(full_input)

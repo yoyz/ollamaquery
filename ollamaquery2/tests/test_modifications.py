@@ -223,6 +223,126 @@ class TestRetryUtility(unittest.TestCase):
                                     max_retries=3, delay=0.01)
             self.assertEqual(mock.call_count, 1)
 
+    def test_http_error_body_is_kept_for_diagnostics(self):
+        """The provider's explanation survives the close().
+
+        Gemini answers a payload carrying a non-OpenAI field with
+        `400 {"error": {"message": "Invalid JSON payload received. Unknown name
+        "top_k": Cannot find field."}}`. `str(HTTPError)` alone only says "HTTP
+        Error 400: Bad Request", which is exactly what made the `/agentic`
+        failure opaque; the body is read before `_close_http_error()`.
+        """
+        body = ('{"error": {"code": 400, "message": '
+                '"Invalid JSON payload received. Unknown name \\"top_k\\": '
+                'Cannot find field.", "status": "INVALID_ARGUMENT"}}')
+        err = HTTPError('http://localhost/x', 400, 'Bad Request', {},
+                        io.BytesIO(body.encode('utf-8')))
+        with patch.object(m, 'urlopen', side_effect=err):
+            with self.assertRaises(HTTPError):
+                m._request_with_retry(Request('http://localhost/x'),
+                                      max_retries=3, delay=0.01)
+        self.assertIn('top_k', err.api_body)
+        message = m.http_error_message(err)
+        self.assertIn('HTTP Error 400', message)
+        self.assertIn('Unknown name "top_k"', message)
+        self.assertNotIn('\n', message)
+
+    def test_http_error_plain_body_is_flattened(self):
+        """A non-JSON body is shown as one bounded line."""
+        err = HTTPError('http://localhost/x', 502, 'Bad Gateway', {},
+                        io.BytesIO(b'  upstream   timeout\n'))
+        m._attach_http_error_body(err)
+        self.assertEqual(m.http_error_message(err),
+                         'HTTP Error 502: Bad Gateway \u2014 upstream timeout')
+        err.close()
+
+    def test_http_error_message_leaves_non_http_errors_alone(self):
+        self.assertEqual(m.http_error_message(RuntimeError('boom')), 'boom')
+
+    def test_retry_on_http_429_honours_retry_after(self):
+        """429 is transient for chat paths, and Retry-After drives the wait."""
+        err = HTTPError('http://localhost/x', 429, 'Too Many Requests',
+                        {'Retry-After': '7'}, io.BytesIO(b'{}'))
+        with patch.object(m, 'urlopen') as mock, patch.object(m.time, 'sleep') as sleep:
+            mock.side_effect = [err, io.BytesIO(b'{"ok": true}')]
+            resp = m._request_with_retry(
+                Request('http://localhost/x'), max_retries=2, delay=0.01,
+                max_retry_after=m.RETRY_AFTER_MAX_SECONDS)
+            self.assertEqual(json.loads(resp.read()), {"ok": True})
+            self.assertEqual(mock.call_count, 2)
+        sleep.assert_called_once_with(7.0)
+
+    def test_429_is_definitive_without_opt_in(self):
+        """Probes/token counters keep failing fast instead of sleeping."""
+        err = HTTPError('http://localhost/x', 429, 'Too Many Requests',
+                        {'Retry-After': '60'}, io.BytesIO(b'{}'))
+        with patch.object(m, 'urlopen') as mock, patch.object(m.time, 'sleep') as sleep:
+            mock.side_effect = err
+            with self.assertRaises(HTTPError):
+                m._request_with_retry(Request('http://localhost/x'),
+                                      max_retries=3, delay=0.01)
+            self.assertEqual(mock.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_429_retry_hint_is_read_from_the_body(self):
+        """Gemini says 'Please retry in 44.9s' in the JSON body, no header."""
+        body = (b'{"error": {"code": 429, "message": "Quota exceeded. '
+                b'Please retry in 44.9s.", "status": "RESOURCE_EXHAUSTED"}}')
+        err = HTTPError('http://localhost/x', 429, 'Too Many Requests', {},
+                        io.BytesIO(body))
+        with patch.object(m, 'urlopen') as mock, patch.object(m.time, 'sleep') as sleep:
+            mock.side_effect = [err, io.BytesIO(b'{}')]
+            m._request_with_retry(Request('http://localhost/x'),
+                                  max_retries=2, delay=0.01,
+                                  max_retry_after=m.RETRY_AFTER_MAX_SECONDS)
+        sleep.assert_called_once_with(44.9)
+
+    def test_retry_hint_beyond_the_cap_fails_fast(self):
+        """A quota window longer than the cap cannot be waited out."""
+        err = HTTPError('http://localhost/x', 429, 'Too Many Requests',
+                        {'Retry-After': '3600'}, io.BytesIO(b'{}'))
+        with patch.object(m, 'urlopen') as mock, patch.object(m.time, 'sleep') as sleep:
+            mock.side_effect = err
+            with self.assertRaises(HTTPError):
+                m._request_with_retry(Request('http://localhost/x'),
+                                      max_retries=3, delay=0.01,
+                                      max_retry_after=m.RETRY_AFTER_MAX_SECONDS)
+            self.assertEqual(mock.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_daily_quota_hint_fails_fast(self):
+        """'retry in 22h33m9.5s' is parsed, and not mistaken for 9.5s."""
+        body = (b'{"error": {"code": 429, "message": "Quota exceeded. '
+                b'Please retry in 22h33m9.580143942s."}}')
+        err = HTTPError('http://localhost/x', 429, 'Too Many Requests', {},
+                        io.BytesIO(body))
+        m._attach_http_error_body(err)
+        self.assertGreater(m._retry_after_seconds(err), 22 * 3600)
+        err.close()
+        err = HTTPError('http://localhost/x', 429, 'Too Many Requests', {},
+                        io.BytesIO(body))
+        with patch.object(m, 'urlopen') as mock, patch.object(m.time, 'sleep') as sleep:
+            mock.side_effect = err
+            with self.assertRaises(HTTPError):
+                m._request_with_retry(Request('http://localhost/x'),
+                                      max_retries=3, delay=0.01,
+                                      max_retry_after=m.RETRY_AFTER_MAX_SECONDS)
+            self.assertEqual(mock.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_429_exhausted_still_raises_with_the_body(self):
+        """After the last attempt the 429 surfaces (and keeps its body)."""
+        body = b'{"error": {"message": "limit: 5"}}'
+        err = HTTPError('http://localhost/x', 429, 'Too Many Requests', {},
+                        io.BytesIO(body))
+        with patch.object(m, 'urlopen', side_effect=err), \
+                patch.object(m.time, 'sleep'):
+            with self.assertRaises(HTTPError):
+                m._request_with_retry(Request('http://localhost/x'),
+                                      max_retries=2, delay=0.01,
+                                      max_retry_after=m.RETRY_AFTER_MAX_SECONDS)
+        self.assertIn('limit: 5', m.http_error_message(err))
+
     def test_retry_on_connectionerror(self):
         """ConnectionError is retried."""
         with patch.object(m, 'urlopen') as mock:
@@ -1300,6 +1420,63 @@ class TestInferenceParamsRegistry(unittest.TestCase):
         keys = list(m.MODEL_INFERENCE_PARAMS_REGISTRY)
         self.assertLess(keys.index('qwen3.6'), keys.index('qwen3'),
                         "qwen3.6 must be matched before generic qwen3")
+
+
+class TestCloudSamplingParams(unittest.TestCase):
+    """Cloud OpenAI-compatible endpoints get only OpenAI sampling fields.
+
+    Gemini's compatibility layer rejects the whole request when `top_k` is
+    present (400 "Invalid JSON payload received. Unknown name 'top_k'"). Chat
+    never passed the inference profile; the agentic step does, so the same
+    model answered in chat and failed on `/agentic preset plan`.
+    """
+
+    def setUp(self):
+        m.CommandContext._instance = None
+        m.CommandContext._initialized = False
+        self.ctx = m.CommandContext()
+        self.ctx.backend = 'gemini'
+        self.ctx.model = 'gemini-4-hydrogen'
+
+    def test_gemini_agentic_payload_has_no_top_k(self):
+        params = m.get_inference_params(self.ctx.model)
+        self.assertIn('top_k', params, "the registry profile itself keeps top_k")
+        tools = [{"type": "function", "function": {
+            "name": "read_file", "description": "Read a file",
+            "parameters": {"type": "object",
+                           "properties": {"file_path": {"type": "string"}},
+                           "required": ["file_path"]}}}]
+        payload = m.RequestBuilder(self.ctx).build_request_payload(
+            [{"role": "user", "content": "salut"}],
+            self.ctx.model, self.ctx.backend, stream_enabled=True,
+            tools=tools, **params)
+        self.assertNotIn('top_k', payload)
+        self.assertEqual(payload['temperature'], 0.4)
+        self.assertEqual(payload['top_p'], 0.95)
+        self.assertIn('tools', payload)
+
+    def test_all_cloud_backends_drop_non_openai_params(self):
+        for backend in ('gemini', 'opencodezen', 'opencodego',
+                        'mistral', 'deepseek'):
+            payload = {}
+            m.RequestBuilder._apply_backend_inference_params(
+                payload, backend,
+                {'temperature': 0.2, 'top_p': 0.9, 'top_k': 20,
+                 'min_p': 0.01, 'presence_penalty': 0.5})
+            self.assertNotIn('top_k', payload, backend)
+            self.assertNotIn('min_p', payload, backend)
+            self.assertNotIn('presence_penalty', payload, backend)
+            self.assertEqual(payload['temperature'], 0.2, backend)
+            self.assertEqual(payload['top_p'], 0.9, backend)
+
+    def test_local_and_vllm_backends_keep_top_k(self):
+        for backend in ('llamacpp', 'strata', 'maas'):
+            payload = {}
+            m.RequestBuilder._apply_backend_inference_params(
+                payload, backend,
+                {'temperature': 0.2, 'top_p': 0.9, 'top_k': 20})
+            self.assertEqual(payload, {'temperature': 0.2, 'top_p': 0.9,
+                                       'top_k': 20}, backend)
 
 
 class TestNoThinkingPayload(unittest.TestCase):
