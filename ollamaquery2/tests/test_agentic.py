@@ -4789,6 +4789,17 @@ class TestNormalizeToolJson(unittest.TestCase):
         self.assertEqual(result["id"], "call_1")
         self.assertEqual(result["arguments"], {"a": 1})
 
+    def test_name_arguments_shape(self):
+        """The JSON body of a `<tool_call>` block (Qwen/Hermes) is normalized."""
+        result = self.loop._normalize_tool_json(
+            '{"name": "list_directory", "arguments": {"path": "/tmp"}}')
+        self.assertEqual(result, {"tool": "list_directory",
+                                  "arguments": {"path": "/tmp"}})
+
+    def test_name_without_arguments_is_not_a_tool_call(self):
+        """An answer carrying only a `name` field stays an answer."""
+        self.assertIsNone(self.loop._normalize_tool_json('{"name": "report.md"}'))
+
 
 class TestToolCallJsonAcceptability(unittest.TestCase):
     """The XML-hybrid filter must not reject legitimate `<`/`>` arguments (M8)."""
@@ -4900,6 +4911,98 @@ class TestParseToolCalls(unittest.TestCase):
                 '{"tool": "list_directory", "arguments": {"path": "."}}')
         result = self.loop.parse_tool_calls(text)
         self.assertEqual(len(result), 1)
+
+
+class TestParseXmlToolCalls(unittest.TestCase):
+    """Text-format `<tool_call>` blocks (unknown models in inline mode).
+
+    An unregistered model is served the inline JSON protocol, but a model
+    trained on its own XML dialect can ignore it. The Qwen3-Coder shape used
+    to fall through to "no tool call in this step", so the call became the
+    final answer and never ran.
+    """
+
+    XML = (
+        "<tool_call>\n"
+        "<function=list_directory>\n"
+        "<parameter=path>\n"
+        "/home/jpeyrard/doc/redhatdocumentation/openshift_container_platform\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+
+    def setUp(self):
+        self.ctx = q.CommandContext()
+        self.ctx.lazy_tool = False
+        self.parser = q.ToolCallParser(self.ctx)
+
+    def test_unknown_model_uses_inline_format(self):
+        self.assertEqual(q.get_tool_format("SomeUnknownModel-27B"), "inline")
+
+    def test_qwen_xml_call_is_parsed(self):
+        self.assertEqual(
+            self.parser.parse_tool_call(self.XML),
+            {"tool": "list_directory",
+             "arguments": {"path": "/home/jpeyrard/doc/redhatdocumentation/"
+                                    "openshift_container_platform"}})
+        self.assertEqual(len(self.parser.parse_tool_calls(self.XML)), 1)
+        self.assertTrue(self.parser.has_tool_call(self.XML))
+
+    def test_multiple_blocks_and_parameter_types(self):
+        text = (
+            "<tool_call>\n<function=grep>\n"
+            "<parameter=pattern>oc-mirror</parameter>\n"
+            "<parameter=path>/tmp</parameter>\n"
+            "<parameter=max_results>100</parameter>\n"
+            "<parameter=case_insensitive>false</parameter>\n"
+            "</function>\n</tool_call>\n"
+            '<tool_call><function name="read_file">'
+            '<parameter name="path">a.txt</parameter>'
+            '<parameter name="limit">5</parameter></function></tool_call>')
+        calls = self.parser.parse_tool_calls(text)
+        self.assertEqual([c["tool"] for c in calls], ["grep", "read_file"])
+        self.assertEqual(calls[0]["arguments"], {
+            "pattern": "oc-mirror", "path": "/tmp",
+            "max_results": 100, "case_insensitive": False})
+        self.assertEqual(calls[1]["arguments"], {"path": "a.txt", "limit": 5})
+
+    def test_string_value_is_kept_verbatim(self):
+        """String args are not unquoted: a quoted file content must round-trip."""
+        text = ('<tool_call><function=write_file>'
+                '<parameter=file_path>x.txt</parameter>'
+                '<parameter=content>"quoted"</parameter></function></tool_call>')
+        self.assertEqual(self.parser.parse_tool_calls(text),
+                         [{"tool": "write_file",
+                           "arguments": {"file_path": "x.txt",
+                                         "content": '"quoted"'}}])
+
+    def test_string_parameter_keeps_numeric_text(self):
+        """`pattern=404` must stay a string, or grep's regex compile breaks."""
+        text = ('<tool_call><function=grep>'
+                '<parameter=pattern>404</parameter></function></tool_call>')
+        self.assertEqual(self.parser.parse_tool_calls(text),
+                         [{"tool": "grep", "arguments": {"pattern": "404"}}])
+
+    def test_json_body_inside_the_block(self):
+        text = ('<tool_call>{"name": "list_directory", '
+                '"arguments": {"path": "/tmp"}}</tool_call>')
+        self.assertEqual(self.parser.parse_tool_calls(text),
+                         [{"tool": "list_directory", "arguments": {"path": "/tmp"}}])
+
+    def test_strict_rejects_xml_embedded_in_prose(self):
+        text = "I will inspect that.\n" + self.XML + "\nThen I will summarize."
+        self.assertEqual(self.parser.parse_tool_calls(text), [])
+
+    def test_lazy_finds_embedded_xml(self):
+        self.ctx.lazy_tool = True
+        text = "I will inspect that.\n" + self.XML + "\nThen I will summarize."
+        self.assertEqual(len(self.parser.parse_tool_calls(text)), 1)
+
+    def test_unclosed_block_looks_truncated(self):
+        self.assertTrue(q.looks_like_truncated_tool_call(
+            "<tool_call>\n<function=list_directory>\n<parameter=path>\n/tmp"))
+        self.assertFalse(q.looks_like_truncated_tool_call(self.XML))
 
 
 class TestArgumentAliases(unittest.TestCase):
@@ -5102,6 +5205,56 @@ class TestToolExecutionExtraction(unittest.TestCase):
             executor.append_messages(messages, "text", [], calls, ["[read_file] ok"], ["ok"], False)
         self.assertEqual(messages[0]["role"], "assistant")
         self.assertTrue(messages[1]["content"].startswith("Tool result:"))
+
+    def test_parse_calls_accepts_text_xml_tool_call(self):
+        """The execution seam reaches the XML fallback, not just has_tool_call."""
+        executor = q.ToolExecution(self.ctx, None, q.ToolCallParser(self.ctx))
+        text = ("<tool_call>\n<function=list_directory>\n"
+                "<parameter=path>/tmp</parameter>\n</function>\n</tool_call>")
+        calls = executor.parse_calls(text, [])
+        self.assertEqual(calls, [{"tool": "list_directory",
+                                  "arguments": {"path": "/tmp"}}])
+
+    def test_parse_calls_merges_text_calls_missing_from_native(self):
+        """A backend that parsed only the first XML block must not drop the rest."""
+        executor = q.ToolExecution(self.ctx, None, q.ToolCallParser(self.ctx))
+        native = [{"function": {"name": "grep",
+                                "arguments": {"pattern": "x"}}}]
+        text = ('<tool_call><function=grep><parameter=pattern>x</parameter>'
+                '</function></tool_call>'
+                '<tool_call><function=read_file>'
+                '<parameter=file_path>a.txt</parameter></function></tool_call>')
+        calls = executor.parse_calls(text, native)
+        self.assertEqual([c["tool"] for c in calls], ["grep", "read_file"])
+        self.assertEqual(len(calls), 2, "native and text grep must be deduped")
+
+    def test_parse_calls_keeps_native_authority_in_native_mode(self):
+        """With the native tools API, the backend list stays authoritative."""
+        executor = q.ToolExecution(self.ctx, None, q.ToolCallParser(self.ctx))
+        native = [{"function": {"name": "grep",
+                                "arguments": {"pattern": "x"}}}]
+        text = ('<tool_call><function=read_file>'
+                '<parameter=file_path>a.txt</parameter></function></tool_call>')
+        calls = executor.parse_calls(text, native, send_tools_api=True)
+        self.assertEqual([c["tool"] for c in calls], ["grep"])
+
+    def test_collect_stream_tool_calls_merges_text_in_inline_mode(self):
+        """The final stream has the same partial-native parsing risk."""
+        finalizer = q.AgenticFinalizer(None, None, None)
+        parser = q.ToolCallParser(self.ctx)
+        host = types.SimpleNamespace(parse_tool_calls=parser.parse_tool_calls,
+                                     parse_tool_call=parser.parse_tool_call)
+        native = [{"function": {"name": "grep",
+                                "arguments": {"pattern": "x"}}}]
+        text = ('<tool_call><function=grep><parameter=pattern>x</parameter>'
+                '</function></tool_call>'
+                '<tool_call><function=read_file>'
+                '<parameter=file_path>a.txt</parameter></function></tool_call>')
+        calls = finalizer.collect_stream_tool_calls(host, native, text)
+        self.assertEqual([c["tool"] for c in calls], ["grep", "read_file"])
+        calls = finalizer.collect_stream_tool_calls(
+            host, native, text, send_tools_api=True)
+        self.assertEqual([c["tool"] for c in calls], ["grep"])
 
     def test_unbound_static_aliases(self):
         self.assertIsInstance(q.ChatLoop.__dict__['_cap_tool_observation'], staticmethod)

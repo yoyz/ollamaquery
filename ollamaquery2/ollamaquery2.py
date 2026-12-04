@@ -20423,6 +20423,20 @@ def normalize_tool_json(json_text: str) -> Optional[dict]:
                 tool_args = {"raw": raw_args}
         elif isinstance(raw_args, dict):
             tool_args = raw_args
+    # Plain name/arguments shape: the JSON body of a text-format
+    # `<tool_call>{"name": …, "arguments": …}</tool_call>` block (Qwen/Hermes
+    # templates). Both keys are required so an ordinary JSON answer carrying a
+    # "name" field is not mistaken for a tool call.
+    if not tool_name and isinstance(obj.get("name"), str) and "arguments" in obj:
+        tool_name = obj["name"]
+        raw_args = obj.get("arguments", {})
+        if isinstance(raw_args, str):
+            try:
+                tool_args = json.loads(raw_args)
+            except json.JSONDecodeError:
+                tool_args = {"raw": raw_args}
+        elif isinstance(raw_args, dict):
+            tool_args = raw_args
     if tool_name:
         return {"tool": tool_name, "arguments": tool_args}
     return None
@@ -20532,6 +20546,142 @@ _XML_HYBRID_RE = re.compile(
     re.IGNORECASE)
 
 
+# Text-format tool calls. Models outside TOOL_FORMAT_REGISTRY are served the
+# inline (JSON) protocol, but a model trained on its own XML dialect may ignore
+# it and emit e.g. the Qwen3-Coder shape into the message body:
+#
+#   <tool_call>
+#   <function=list_directory>
+#   <parameter=path>
+#   /some/dir
+#   </parameter>
+#   </function>
+#   </tool_call>
+#
+# Without a fallback the parser reported "no tool call", the call became the
+# final answer and the tool never ran. Both spellings (`<function=NAME>` and
+# `<function name="NAME">`) are accepted, and the block body may also be a
+# plain JSON object (`<tool_call>{"name": …, "arguments": …}</tool_call>`).
+_XML_TOOL_CALL_RE = re.compile(
+    r"<tool_call\b[^>]*>(.*?)</tool_call\s*>",
+    re.IGNORECASE | re.DOTALL)
+_XML_TOOL_OPEN_RE = re.compile(r"<tool_call\b", re.IGNORECASE)
+_XML_FUNCTION_RE = re.compile(
+    r"<function\s*=\s*[\"']?([^\"'\s>]+)[\"']?\s*>(.*?)</function\s*>"
+    r"|<function\s+name\s*=\s*[\"']?([^\"'\s>]+)[\"']?\s*>(.*?)</function\s*>",
+    re.IGNORECASE | re.DOTALL)
+_XML_PARAMETER_RE = re.compile(
+    r"<parameter\s*=\s*[\"']?([^\"'\s>]+)[\"']?\s*>(.*?)</parameter\s*>"
+    r"|<parameter\s+name\s*=\s*[\"']?([^\"'\s>]+)[\"']?\s*>(.*?)</parameter\s*>",
+    re.IGNORECASE | re.DOTALL)
+
+
+def _xml_argument_value(raw: str, value_type: str = "") -> object:
+    """Give one `<parameter>` value the type its tool schema declares.
+
+    The XML dialect transports every value as text. Typing by declared type
+    keeps `case_insensitive=false` from reaching the tool as the truthy string
+    "false" and `max_results=100` from staying text, while a *string* argument
+    keeps its bytes: a numeric regex (`pattern=404`) or a directory named
+    `2024` must not become an int. Unknown parameters (MCP tools are not in
+    `AGENTIC_TOOL_DEFS`) stay text; the builtin handlers convert numbers with
+    `int()` where needed.
+    """
+    value = raw.strip()
+    if value_type == "string":
+        # Keep string bytes verbatim: unquoting would corrupt a file content
+        # that legitimately starts and ends with a quote, and the Qwen template
+        # does not quote values in the first place.
+        return value
+    if value_type == "boolean":
+        lowered = value.lower()
+        if lowered in ("true", "false"):
+            return lowered == "true"
+        return value
+    if value_type in ("integer", "number", "array", "object"):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    return value
+
+
+def _xml_block_tool_calls(inner: str) -> list[dict]:
+    """Normalize the inside of one `<tool_call>` block to tool-call dicts."""
+    stripped = inner.strip()
+    if stripped.startswith("{"):
+        result = normalize_tool_json(stripped)
+        if result:
+            return [result]
+    calls = []
+    for match in _XML_FUNCTION_RE.finditer(inner):
+        name = match.group(1) or match.group(3)
+        body = match.group(2) if match.group(1) else match.group(4)
+        name = (name or "").strip()
+        if not name:
+            continue
+        definition = AGENTIC_TOOL_DEFS.get(name) or {}
+        properties = (definition.get("parameters") or {}).get("properties") or {}
+        arguments = {}
+        for param in _XML_PARAMETER_RE.finditer(body or ""):
+            key = param.group(1) or param.group(3)
+            value = param.group(2) if param.group(1) else param.group(4)
+            key = (key or "").strip()
+            if key:
+                declared = properties.get(key) or {}
+                arguments[key] = _xml_argument_value(
+                    value or "", declared.get("type", ""))
+        calls.append({"tool": name, "arguments": arguments})
+    return calls
+
+
+def tool_call_identity(call: dict) -> tuple:
+    """Stable identity of a normalized tool call, for deduplication."""
+    return (str(call.get("tool") or ""),
+            json.dumps(call.get("arguments", {}), sort_keys=True))
+
+
+def extract_xml_tool_calls(text: str, lazy: bool = False) -> list[dict]:
+    """Extract text-format `<tool_call>` blocks (Qwen-style XML).
+
+    Strict mode mirrors the JSON policy: the blocks must start the message, or
+    end it (a short narration before a trailing call is allowed). Lazy mode
+    scans the whole text. Identical calls are deduplicated.
+    """
+    matches = list(_XML_TOOL_CALL_RE.finditer(text))
+    if not matches:
+        return []
+    if not lazy:
+        if not text[:matches[0].start()].strip():
+            selected = []
+            cursor = 0
+            for match in matches:
+                if text[cursor:match.start()].strip():
+                    break
+                selected.append(match)
+                cursor = match.end()
+        elif not text[matches[-1].end():].strip():
+            selected = []
+            cursor = matches[-1].start()
+            for match in reversed(matches):
+                if text[match.end():cursor].strip():
+                    break
+                selected.insert(0, match)
+                cursor = match.start()
+        else:
+            return []
+        matches = selected
+    calls = []
+    seen = set()
+    for match in matches:
+        for call in _xml_block_tool_calls(match.group(1)):
+            key = tool_call_identity(call)
+            if key not in seen:
+                seen.add(key)
+                calls.append(call)
+    return calls
+
+
 def looks_like_truncated_tool_call(text: str) -> bool:
     """Detect an in-flight (unbalanced) tool-call JSON opening in partial text.
 
@@ -20545,7 +20695,9 @@ def looks_like_truncated_tool_call(text: str) -> bool:
         return False
     idx = find_tool_call_brace(text)
     if idx == -1:
-        return False
+        # Same idea for a text-format XML call: an opening `<tool_call>` with
+        # no closing tag means the model was cut off mid-call.
+        return bool(_XML_TOOL_OPEN_RE.search(text)) and not _XML_TOOL_CALL_RE.search(text)
     return extract_json_balanced(text, idx) is None
 
 
@@ -20583,7 +20735,12 @@ class ToolCallParser:
         if result:
             return result
         # Pass 3: bare JSON object with "tool" key
-        return self._parse_bare_tool_call(text, lazy)
+        result = self._parse_bare_tool_call(text, lazy)
+        if result:
+            return result
+        # Pass 4: text-format XML tool call (`<tool_call>` block, Qwen-style).
+        calls = extract_xml_tool_calls(text, lazy=lazy)
+        return calls[0] if calls else None
 
     def _parse_fenced_tool_call(self, text: str, lazy: bool) -> Optional[dict]:
         """Pass 2: extract a tool call from a fenced ```json code block.
@@ -20689,8 +20846,15 @@ class ToolCallParser:
                 return [normalized]
 
         if lazy:
-            return self._extract_tool_calls_lazy(text)
-        return self._extract_tool_calls_strict(text)
+            calls = self._extract_tool_calls_lazy(text)
+        else:
+            calls = self._extract_tool_calls_strict(text)
+        if calls:
+            return calls
+        # Text-format XML fallback (Qwen-style `<tool_call>` blocks). Unknown
+        # models run in inline mode and may emit their trained XML dialect
+        # instead of the bare JSON the prompt asks for.
+        return extract_xml_tool_calls(text, lazy=lazy)
 
     def has_tool_call(self, text: str) -> bool:
         """Whether the text contains a parseable tool call (partial-output check).
@@ -21521,18 +21685,23 @@ class ToolExecution:
         return observations, raw_observations, abort_loop, last_tool_call, last_tool_count, final_answer
 
     # === Normalization ===
-    def parse_calls(self, response_text: str, api_tool_calls: list) -> list:
-        """Build normalized tool calls from either native API calls or inline JSON text.
+    def parse_calls(self, response_text: str, api_tool_calls: list,
+                    send_tools_api: bool = False) -> list:
+        """Build normalized tool calls from native API calls and/or inline text.
 
         Args:
-            response_text: Assistant text content (may embed JSON tool calls).
+            response_text: Assistant text content (may embed JSON/XML tool calls).
             api_tool_calls: Native `tool_calls` from the response (already
                 backend-normalized), or an empty list.
+            send_tools_api: Whether the native tools API was used. Inline mode
+                merges the text calls with any native call the backend managed
+                to parse; native mode keeps the backend list authoritative.
 
         Returns:
             list of {"tool": name, "arguments": args} dicts (may be empty).
         """
         tool_calls = []
+        seen = set()
         if api_tool_calls:
             for tc in api_tool_calls:
                 func = tc.get('function', {})
@@ -21558,9 +21727,23 @@ class ToolExecution:
                     args = args_raw
                 if not name:
                     continue
-                tool_calls.append({"tool": name, "arguments": args})
-        elif response_text:
-            tool_calls = self.parser.parse_tool_calls(response_text)
+                call = {"tool": name, "arguments": args}
+                key = tool_call_identity(call)
+                if key not in seen:
+                    seen.add(key)
+                    tool_calls.append(call)
+        # A backend may parse only part of a multi-call text response (e.g. the
+        # first Qwen XML block) and leave the rest in `content`. Inline mode
+        # treats the text as the authority and merges what it carries — the
+        # native-only path used to silently drop the remaining calls and their
+        # observations. Native mode keeps the backend list (tool-role pairing
+        # depends on it).
+        if response_text and (not send_tools_api or not tool_calls):
+            for extra in self.parser.parse_tool_calls(response_text):
+                key = tool_call_identity(extra)
+                if key not in seen:
+                    seen.add(key)
+                    tool_calls.append(extra)
             if not tool_calls:
                 single = self.parser.parse_tool_call(response_text)
                 if single:
@@ -21815,7 +21998,8 @@ class AgenticFinalizer:
                     stream_tool_calls_out.clear()
                 if response or stream_tool_calls_out:
                     stream_tool_calls = self.collect_stream_tool_calls(
-                        host, stream_tool_calls_out, response)
+                        host, stream_tool_calls_out, response,
+                        state.send_tools_api)
                     if stream_tool_calls:
                         stream_tool_used = self.execute_stream_tool_calls(
                             host, stream_tool_calls, stream_tool_calls_out,
@@ -21846,21 +22030,27 @@ class AgenticFinalizer:
         return observation
 
     def collect_stream_tool_calls(self, host: object, stream_tool_calls_out: list,
-                                  response: str) -> list:
+                                  response: str,
+                                  send_tools_api: bool = False) -> list:
         """Normalize tool calls from the final streaming response.
 
         Args:
             host: The ChatLoop (inline parser doors).
             stream_tool_calls_out: Accumulated native tool calls from the stream.
             response: The streamed response text.
+            send_tools_api: Whether the native tools API was used. Inline mode
+                merges text calls with the native list; native mode keeps the
+                native list authoritative.
 
         Returns:
             List of {"tool", "arguments"} dicts.
 
-        Prefers native `tool_calls` out-params; falls back to parsing the text
-        response for inline JSON tool calls.
+        Prefers native `tool_calls` out-params; in inline mode it also parses
+        the text response, because a backend may have parsed only the first of
+        several concatenated calls and left the rest in `content`.
         """
         stream_tool_calls = []
+        seen = set()
         if stream_tool_calls_out:
             for tc in stream_tool_calls_out:
                 func = tc.get("function", {})
@@ -21870,9 +22060,17 @@ class AgenticFinalizer:
                     args = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
                 except json.JSONDecodeError:
                     args = {"raw": args_raw}
-                stream_tool_calls.append({"tool": name, "arguments": args})
-        if not stream_tool_calls and response:
-            stream_tool_calls = host.parse_tool_calls(response)
+                call = {"tool": name, "arguments": args}
+                key = tool_call_identity(call)
+                if key not in seen:
+                    seen.add(key)
+                    stream_tool_calls.append(call)
+        if response and (not send_tools_api or not stream_tool_calls):
+            for extra in host.parse_tool_calls(response):
+                key = tool_call_identity(extra)
+                if key not in seen:
+                    seen.add(key)
+                    stream_tool_calls.append(extra)
             if not stream_tool_calls:
                 single = host.parse_tool_call(response)
                 if single:
@@ -22034,7 +22232,8 @@ class AgenticFinalizer:
             reentry_text, reentry_api_calls = self.step_content(reentry_response)
             if not reentry_text and not reentry_api_calls:
                 break
-            reentry_tools = host._parse_agentic_tool_calls(reentry_text, reentry_api_calls)
+            reentry_tools = host._parse_agentic_tool_calls(
+                reentry_text, reentry_api_calls, send_tools_api)
             if not reentry_tools:
                 if reentry_text:
                     host.messages.append({'role': 'assistant', 'content': reentry_text})
@@ -22739,7 +22938,7 @@ class AgenticRunner:
             return "break"
 
         tool_calls = host._parse_agentic_tool_calls(
-            state.response_text, api_tool_calls)
+            state.response_text, api_tool_calls, state.send_tools_api)
 
         if state.logger:
             first_call = tool_calls[0] if tool_calls else None
@@ -22792,10 +22991,16 @@ class AgenticRunner:
             if state.response_text:
                 # Say why the loop stopped: without this a model that simply
                 # decided to stop looks like a harness cut, and the user retypes
-                # "ok vas y" to find out.
+                # "ok vas y" to find out. When the step's content was not
+                # streamed live, the finalizer re-generates it — do not announce
+                # a final answer that is about to be replaced.
+                if feedback.content_streamed:
+                    label = "the model's text is the final answer."
+                else:
+                    label = "re-generating the final answer to stream it."
                 print(colorize(
-                    "\n[Agentic] No tool call in this step — the model's text is the "
-                    "final answer.", 'muted'), file=sys.stderr)
+                    f"\n[Agentic] No tool call in this step — {label}", 'muted'),
+                    file=sys.stderr)
             # The step's content may already be on the terminal
             # (thinking mode streams it live) — finalize must then
             # skip the final re-generation.
@@ -26863,9 +27068,11 @@ class ChatLoop:
             tool_calls, last_tool_call, last_tool_count, iteration, logger, messages,
             response_text, api_tool_calls)
 
-    def _parse_agentic_tool_calls(self, response_text: str, api_tool_calls: list) -> list:
-        """Build normalized tool calls from native API calls or inline JSON text."""
-        return self._tool_exec().parse_calls(response_text, api_tool_calls)
+    def _parse_agentic_tool_calls(self, response_text: str, api_tool_calls: list,
+                                  send_tools_api: bool = False) -> list:
+        """Build normalized tool calls from native API calls and/or text."""
+        return self._tool_exec().parse_calls(
+            response_text, api_tool_calls, send_tools_api)
 
     def _append_tool_messages(self, messages: list[Message], response_text: str, api_tool_calls: list,
                               tool_calls: list, observations: list, raw_observations: list,
