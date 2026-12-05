@@ -1,6 +1,6 @@
 # Code Structure — ollamaquery2.py
 
-Snapshot: **2026-11-23**, `__version__ = "0.5.2"`, **27 725 lines**.
+Snapshot: **2026-12-05**, `__version__ = "0.5.3"`, **29 164 lines**.
 Regenerated from the section markers (`# ============= …`) and an AST pass, not
 patched by hand — see §8. Numbers drift; regenerate rather than trust a diff.
 
@@ -32,7 +32,15 @@ patched by hand — see §8. Numbers drift; regenerate rather than trust a diff.
 > the `fetch_url` SSRF guard (URL / connection / redirect layers, guarded
 > opener) plus the shell-gate code-execution options
 > (`_shell_exec_option_reason`) and double-quoted substitutions — net
-> **+672 lines** over 0.5.1. **§3 was regenerated from the AST for 0.5.2**;
+> **+672 lines** over 0.5.1.
+> The `0.5.3` pass (2026-12-05) is the post-0.5.2 feature batch: the
+> `scratch` preset and end-of-session retention, `/agentic policy` and
+> `/agentic tools` (the derived effect matrix and the session subset ∩ tier),
+> the A3 log↔session link, the L2 status/tool-call feedback, Gemini thought
+> signatures + HTTP error bodies + literal paste blocks, the text-format XML
+> tool fallback (Qwen `<tool_call>` plus the merge with partial native calls),
+> and the Hy4-Flash profile (native `tools`, no client sampling). Net
+> **+1 439 lines** over 0.5.2. **§3 was regenerated from the AST for 0.5.3**;
 > §2 and §4 still carry the older ranges and need the section-marker pass
 > (the names and descriptions remain accurate).
 
@@ -110,39 +118,40 @@ functions including property accessors.
 
 | Class                            | Lines       | Size | Defs | Role                                                                                        |
 | -------------------------------- | ----------- | ---- | ---- | ------------------------------------------------------------------------------------------- |
-| `CommandContext`                 | 2508–3083   | 576  | 25   | State singleton: connection, session, token counting, stats, agentic flags, `path_acl`      |
-| `SessionAccess`                  | 2207–2505   | 299  | 6    | Session access inventory (A1): paths/commands, bwrap tag, JSONL `access`                    |
-| `SessionManager`                 | 3953–4183   | 231  | 12   | Save/list/resolve/load sessions; names are slots, ids are stable                            |
-| `Executor`                       | 8943–9522   | 580  | 20   | Host/container/bwrap runner (gate-aware; bounded output; `exec` reuses a running container) |
-| `PathAcl`                        | 10573–10900 | 328  | 10   | Session-scoped allow/ask/deny policy (read/write, longest-prefix, ask is bypass-immune)     |
-| `MCPServerConfig / MCPConfig`    | 13880–13945 | 66   | 4    | Parsed MCP configuration                                                                    |
-| `MCPToolEntry`                   | 14393–14445 | 53   | 4    | One catalog entry + plan-eligibility predicates                                             |
-| `StdioMCPTransport`              | 14670–14813 | 144  | 10   | argv, no shell, own process group, stderr tail, framed writes                               |
-| `InMemoryMCPTransport`           | 14816–14866 | 51   | 7    | Test transport                                                                              |
-| `MCPConnection`                  | 14871–15021 | 151  | 7    | Reader thread, id→Event multiplexer, cancellation on timeout                                |
-| `MCPClient`                      | 15039–15181 | 143  | 8    | initialize → initialized → paginated `tools/list` → `tools/call`                            |
-| `MCPManager`                     | 15186–15419 | 234  | 19   | Lazy/eager startup, catalog aggregation, routing, policy sets                               |
-| `ToolRegistry`                   | 15421–15829 | 409  | 14   | Dispatch, aliases, confirmation, plan surface, prompt block                                 |
-| `AgenticLogger`                  | 15871–15973 | 103  | 5    | JSONL session log, retention, fail-soft                                                     |
-| `DebugManager`                   | 15980–16064 | 85   | 6    | Per-category debug levels                                                                   |
-| `RequestBuilder`                 | 16108–16463 | 356  | 13   | Outbound payload shaping (backend is an explicit argument)                                  |
-| `StatsCalculator`                | 16469–16711 | 243  | 6    | Timings, token split, stats line                                                            |
-| `StreamParser`                   | 16717–17087 | 371  | 9    | Chunk shapes + sync aggregation (late-bound line provider)                                  |
-| `ModelQuery`                     | 17141–17893 | 753  | 39   | Transport, retries, display, doors onto the three collaborators                             |
-| `ChatCompleter`                  | 17953–18253 | 301  | 12   | Tab completion (commands, paths, models, subcommands, MCP servers, session handles)         |
-| `SSRFBlocked + guarded handlers` | 18987–19217 | 231  | 6    | fetch_url guard: refusal type, guarded HTTP(S) connection/handler, per-hop redirects        |
-| `CoreHTMLStripper`               | 19457–19533 | 77   | 6    | stdlib HTMLParser subclass for `/curl` and `fetch_url`                                      |
-| `ToolCallParser`                 | 19739–19966 | 228  | 9    | Strict/lazy tool-call extraction                                                            |
-| `TimeoutEvent`                   | 19993–20009 | 17   | 0    | Frozen facts of one timed-out step                                                          |
-| `AgenticTimeoutPolicy`           | 20012–20276 | 265  | 8    | 3-state escalation + nudge + ceiling                                                        |
-| `StepFeedback`                   | 20302–20502 | 201  | 8    | Per-step streaming feedback                                                                 |
-| `ToolExecution`                  | 20517–20816 | 300  | 9    | Tool run, observation cap, same-tool guard, message append                                  |
-| `AgenticFinalizer`               | 20822–21205 | 384  | 8    | Post-loop phase + bounded streaming re-entry                                                |
-| `ReActState`                     | 21222–21264 | 43   | 1    | One query's mutable state (replaces nine threaded locals)                                   |
-| `AgenticRunner`                  | 21267–22163 | 897  | 25   | The step loop                                                                               |
-| `WireView`                       | 22169–22653 | 485  | 19   | Outbound request accounting + `/promptshow`                                                 |
-| `ConversationStore`              | 22660–23130 | 471  | 21   | Messages, session binding, compaction                                                       |
-| `ChatLoop`                       | 23137–26121 | 2985 | 126  | Command dispatch, query paths, doors onto every collaborator                                |
+| `CommandContext`                 | 2608–3193   | 586  | 25   | State singleton: connection, session, token counting, stats, agentic flags, `path_acl`      |
+| `SessionAccess`                  | 2307–2605   | 299  | 6    | Session access inventory (A1): paths/commands, bwrap tag, JSONL `access`                    |
+| `SessionManager`                 | 4063–4293   | 231  | 12   | Save/list/resolve/load sessions; names are slots, ids are stable                            |
+| `Executor`                       | 9153–9750   | 598  | 20   | Host/container/bwrap runner (gate-aware; bounded output; `exec` reuses a running container) |
+| `AgenticPreset`                  | 10026–10056 | 31   | 2    | Frozen preset projections: intent, tools, approval, engine, project, net                    |
+| `PathAcl`                        | 11011–11348 | 338  | 10   | Session-scoped allow/ask/deny policy (read/write, longest-prefix, ask is bypass-immune)     |
+| `MCPServerConfig / MCPConfig`    | 14455–14520 | 66   | 4    | Parsed MCP configuration                                                                    |
+| `MCPToolEntry`                   | 14968–15020 | 53   | 4    | One catalog entry + plan-eligibility predicates                                             |
+| `StdioMCPTransport`              | 15245–15388 | 144  | 10   | argv, no shell, own process group, stderr tail, framed writes                               |
+| `InMemoryMCPTransport`           | 15391–15441 | 51   | 7    | Test transport                                                                              |
+| `MCPConnection`                  | 15446–15596 | 151  | 7    | Reader thread, id→Event multiplexer, cancellation on timeout                                |
+| `MCPClient`                      | 15614–15756 | 143  | 8    | initialize → initialized → paginated `tools/list` → `tools/call`                            |
+| `MCPManager`                     | 15761–15994 | 234  | 19   | Lazy/eager startup, catalog aggregation, routing, policy sets                               |
+| `ToolRegistry`                   | 15996–16426 | 431  | 14   | Dispatch, aliases, confirmation, plan surface, session tool subset, prompt block            |
+| `AgenticLogger`                  | 16489–16602 | 114  | 5    | JSONL session log (session-linked), retention, fail-soft                                    |
+| `DebugManager`                   | 16609–16693 | 85   | 6    | Per-category debug levels                                                                   |
+| `RequestBuilder`                 | 16748–17199 | 452  | 16   | Outbound payload shaping (backend is an explicit argument)                                  |
+| `StatsCalculator`                | 17205–17447 | 243  | 6    | Timings, token split, stats line                                                            |
+| `StreamParser`                   | 17453–17856 | 404  | 10   | Chunk shapes + sync aggregation (late-bound line provider)                                  |
+| `ModelQuery`                     | 17910–18671 | 762  | 39   | Transport, retries, display, doors onto the three collaborators                             |
+| `ChatCompleter`                  | 18737–19037 | 301  | 12   | Tab completion (commands, paths, models, subcommands, MCP servers, session handles)         |
+| `SSRFBlocked + guarded handlers` | 19810–20040 | 231  | 6    | fetch_url guard: refusal type, guarded HTTP(S) connection/handler, per-hop redirects        |
+| `CoreHTMLStripper`               | 20280–20356 | 77   | 6    | stdlib HTMLParser subclass for `/curl` and `fetch_url`                                      |
+| `ToolCallParser`                 | 20714–20953 | 240  | 9    | Strict/lazy tool-call extraction (JSON + text-format XML, native merge)                     |
+| `TimeoutEvent`                   | 20980–20996 | 17   | 0    | Frozen facts of one timed-out step                                                          |
+| `AgenticTimeoutPolicy`           | 20999–21263 | 265  | 8    | 3-state escalation + nudge + ceiling                                                        |
+| `StepFeedback`                   | 21294–21549 | 256  | 10   | Per-step streaming feedback                                                                 |
+| `ToolExecution`                  | 21564–21882 | 319  | 9    | Tool run, observation cap, same-tool guard, message append, native/text call merge          |
+| `AgenticFinalizer`               | 21888–22288 | 401  | 8    | Post-loop phase + bounded streaming re-entry, native/text call merge                        |
+| `ReActState`                     | 22305–22347 | 43   | 1    | One query's mutable state (replaces nine threaded locals)                                   |
+| `AgenticRunner`                  | 22350–23261 | 912  | 25   | The step loop                                                                               |
+| `WireView`                       | 23267–23751 | 485  | 19   | Outbound request accounting + `/promptshow`                                                 |
+| `ConversationStore`              | 23758–24228 | 471  | 21   | Messages, session binding, compaction                                                       |
+| `ChatLoop`                       | 24235–27560 | 3326 | 131  | Command dispatch, query paths, doors onto every collaborator                                |
 ## 4. Architecture
 
 ```

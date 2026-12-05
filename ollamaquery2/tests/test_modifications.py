@@ -1422,6 +1422,59 @@ class TestInferenceParamsRegistry(unittest.TestCase):
                         "qwen3.6 must be matched before generic qwen3")
 
 
+class TestHy4Profile(unittest.TestCase):
+    """Hy4-Flash must use native tools and leave sampling to Strata.
+
+    Hy4's template defines its own XML dialect; Strata translates it only when
+    the request uses the native `tools` array. Its model card also recommends
+    temperature 0.9 / top_p 1.0 / top_k off, and Strata applies that profile
+    only when the request carries no sampling fields at all.
+    """
+
+    def setUp(self):
+        self.ctx = m.CommandContext()
+        self._saved = (self.ctx.backend, self.ctx.base_url, self.ctx.model,
+                       self.ctx.agentic_mode, self.ctx.context_window_size,
+                       self.ctx.max_output_tokens)
+        self.ctx.backend = 'strata'
+        self.ctx.base_url = 'http://127.0.0.1:1'
+        self.ctx.model = 'hy4-flash-sq-96'
+        self.ctx.agentic_mode = True
+        self.ctx.context_window_size = 196608
+        self.ctx.max_output_tokens = m.DEFAULT_MAX_OUTPUT_TOKENS
+        self.loop = m.ChatLoop(self.ctx)
+
+    def tearDown(self):
+        (self.ctx.backend, self.ctx.base_url, self.ctx.model,
+         self.ctx.agentic_mode, self.ctx.context_window_size,
+         self.ctx.max_output_tokens) = self._saved
+
+    def test_native_tool_format(self):
+        for alias in ('hy4-flash-sq-96', 'Hy4-Flash', 'tencent/Hy4-flash'):
+            self.assertEqual(m.get_tool_format(alias), 'openai', alias)
+
+    def test_no_sampling_override(self):
+        for alias in ('hy4-flash-sq-96', 'Hy4-Flash'):
+            self.assertEqual(m.get_inference_params(alias), {}, alias)
+
+    def test_prompt_uses_tools_array_not_inline_defs(self):
+        content, tools, send_tools_api = self.loop._agentic_prompt_and_tools()
+        self.assertTrue(send_tools_api)
+        self.assertIsNotNone(tools)
+        self.assertEqual(len(tools), len(m.AGENTIC_TOOL_DEFS))
+        self.assertNotIn('"name": "read_file"', content)
+        self.assertIn(m.AGENTIC_FORMAT_NATIVE, content)
+
+    def test_strata_payload_carries_no_sampling(self):
+        params = m.get_inference_params(self.ctx.model)
+        payload = m.RequestBuilder(self.ctx).build_request_payload(
+            [{'role': 'user', 'content': 'hi'}], self.ctx.model,
+            self.ctx.backend, stream_enabled=True, **params)
+        for key in ('temperature', 'top_p', 'top_k', 'min_p',
+                    'presence_penalty', 'repeat_penalty'):
+            self.assertNotIn(key, payload)
+
+
 class TestCloudSamplingParams(unittest.TestCase):
     """Cloud OpenAI-compatible endpoints get only OpenAI sampling fields.
 

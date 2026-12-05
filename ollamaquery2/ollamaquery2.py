@@ -71,7 +71,7 @@ except ImportError:
 import atexit
 
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 
 
 # ============================================================================
@@ -4448,6 +4448,11 @@ AGENTIC_PROMPT_STYLE_DEFAULT = "strict"
 # IMPORTANT: Longer/more-specific substrings must come before shorter ones
 # to avoid false matches (e.g. "qwen3.5" before "qwen3").
 TOOL_FORMAT_REGISTRY = [
+    # Hy4-Flash's chat template defines its own XML dialect
+    # (`<tool_call:opensource>`); Strata translates it to native tool_calls.
+    # Send the native `tools` array so the template is used as trained — the
+    # inline JSON protocol produces `:opensource` tag garbage instead.
+    ("hy4", "openai"),
     ("qwen3.5", "openai"),
     ("qwen3", "openai"),
     ("granite4", "openai"),
@@ -4578,6 +4583,11 @@ def agentic_system_prompt(ctx, tool_defs_block: str = "",
 # Values are passed as top-level fields to the llama.cpp OpenAI-compatible API.
 # Sources: HuggingFace model card "Best Practices" sections.
 MODEL_INFERENCE_PARAMS_REGISTRY = {
+    # Hy4-Flash: send no sampling fields at all. Strata applies its model-card
+    # profile (temperature 0.9, top_p 1.0, top_k off) only when the request
+    # carries none; the generic 0.7 / 0.9 / top_k 40 profile over-constrained
+    # this checkpoint and correlated with repeated `:opensource` closing tags.
+    "hy4": {},
     # No "glm-5" entry on purpose. One was added (inherited from the validated
     # glm-4.7-Flash profile, never measured on 5.3) because the family was
     # thought to overthink on the generic defaults — but on the MaaS gateway
