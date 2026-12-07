@@ -2666,7 +2666,7 @@ class TestAgenticPolicy(unittest.TestCase):
             loop._handle_agentic_policy()
         out = sink.getvalue()
         self.assertIn("preset=work", out)
-        self.assertIn("tools=all(15)", out)
+        self.assertIn(f"tools=all({len(m.AGENTIC_TOOL_DEFS)})", out)
         self.assertIn("./src/main.c", out)
         self.assertIn("/etc/hosts", out)
         self.assertIn("rm -rf ~", out)
@@ -2682,7 +2682,7 @@ class TestAgenticPolicy(unittest.TestCase):
             loop._handle_agentic_policy()
         out = sink.getvalue()
         self.assertIn("preset=exec", out)
-        self.assertIn("tools=9/15", out)
+        self.assertIn(f"tools={len(m.EXEC_MODE_TOOLS)}/{len(m.AGENTIC_TOOL_DEFS)}", out)
         self.assertIn("write_file", out)
         self.assertIn("unavailable", out)
         self.assertIn("sandbox bounds shell commands only", out)
@@ -2727,7 +2727,8 @@ class TestAgenticPolicy(unittest.TestCase):
         with contextlib.redirect_stderr(sink):
             loop._handle_agentic_policy()
         out = sink.getvalue()
-        self.assertIn("tools=1/15", out)
+        self.assertIn(
+            f"tools={len(ctx.agentic_tool_subset)}/{len(m.AGENTIC_TOOL_DEFS)}", out)
         self.assertIn("write_file", out)
         self.assertIn("(any command)", out)
         self.assertIn("unavailable", out)

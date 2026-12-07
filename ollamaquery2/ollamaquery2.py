@@ -243,6 +243,7 @@ MAX_CONTEXT_SIZE = 4192000  # 4M tokens maximum limit (prevent OOM)
 MAX_READ_FILE_SIZE = 102400    # 100K chars max per agentic read_file page (≈100 KB ASCII)
 MAX_READ_LINES = 2000          # max lines per agentic read_file page
 MAX_READ_LINE_LENGTH = 2000    # per-line truncation in read_file pages
+MAX_VIEW_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MiB per view_image attachment
 MAX_GREP_RESULTS = 100         # max matches returned per grep tool call
 MAX_GREP_LINE_LENGTH = 500     # per-line truncation in grep results
 MAX_GREP_OUTPUT_CHARS = 14000  # hard cap on rendered grep output (context safety)
@@ -1752,6 +1753,23 @@ def guess_image_mime(b64_data: str) -> str:
     return "jpeg"
 
 
+def _image_mime_from_head(head: bytes) -> Optional[str]:
+    """Return the image MIME type from a file's first bytes, or None.
+
+    `guess_image_mime` defaults to "jpeg" for anything it does not recognize;
+    `view_image` must instead refuse a file that is not actually an image.
+    """
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
 def fetch_models_ollama(base_url: str) -> list:
     """Fetch available models from Ollama API.
 
@@ -2261,7 +2279,7 @@ def _session_access_tool_label(tool_name: str, args: dict) -> str:
     (`glob`, `apply_patch`), so the audit never loses a call just because it
     was refused, errored, or touched no visible file.
     """
-    if tool_name in ("read_file", "write_file", "edit_file"):
+    if tool_name in ("read_file", "view_image", "write_file", "edit_file"):
         return f"{tool_name} {args.get('file_path') or '?'}"
     if tool_name == "list_directory":
         return f"list_directory {args.get('path') or '.'}"
@@ -2335,6 +2353,7 @@ class SessionAccess:
     # Tool argument -> operation for tools whose paths are explicit.
     FILE_PATHS = {
         "read_file": (("file_path",), "read"),
+        "view_image": (("file_path",), "read"),
         "list_directory": (("path",), "read"),
         "grep": (("path",), "read"),
         "diff": (("file1", "file2"), "read"),
@@ -4372,6 +4391,7 @@ AGENTIC_RULES_BLOCK = """## General rules
 - Be precise with file paths. If you create a file in a subdirectory, use the same path when compiling or reading it later.
 - Mirror the user's language — if they write in French, reply in French.
 - Use the dedicated tools instead of shell equivalents (`cat`, `head`, `tail`, `find`, `sed -i`, `echo >`): read_file pages large files and returns the `next` offset, grep/glob/list_directory are path-ACL checked, their output is not cut off by the observation cap, and they act on the host project even in sandbox mode. Write with write_file/edit_file whenever writing is allowed. Use run_command (when a shell is available) to RUN things — compilers, builds, tests, binaries, system inspection — and for what no tool covers.
+- To inspect an image (PNG/JPEG/GIF/WebP), call `view_image(file_path=...)`: it attaches the picture to the next step so you can see it. `read_file` returns the compressed bytes and cannot show the picture.
 - Temporary files: write under `$TMPDIR` (the session scratch), not `/tmp`; the scratch is wiped at exit (keep it with `/agentic scratch keep on`), so copy anything you must keep to its final place before the session ends.
 - A path refused by the path ACL (`[path ACL denied]`) means stop that attempt: do NOT retry it with run_command/run_python. Call path_policy once to see what you may use, then continue with an allowed path or tell the user what to grant.
 - The user's message may already include file contents they referenced (marked `[Content of local file ...]`). If the information you need is already in the conversation, answer directly — do NOT call tools merely to confirm, re-read, or "explore" what you were already given."""
@@ -4385,7 +4405,7 @@ AGENTIC_PLAN_BLOCK = """## Read-only planning mode
 You are operating in READ-ONLY PLANNING MODE. Your job is to INSPECT and PLAN, never to change anything.
 
 - You MUST NOT modify, create, delete, move, or overwrite any files, and you MUST NOT change any system state.
-- Only use the tools available to you to read and inspect: read_file, list_directory, glob, grep, fetch_url, diff, git_inspect, kubernetes_cluster_query, path_policy (which paths you may touch).
+- Only use the tools available to you to read and inspect: read_file, view_image, list_directory, glob, grep, fetch_url, diff, git_inspect, kubernetes_cluster_query, path_policy (which paths you may touch).
 - You are confined to the project's current working directory. Requests for paths outside it are REFUSED automatically — do not attempt /home, /etc, /proc, /sys, or any absolute path outside the project.
 - Never attempt write_file, run_python, run_command, patch, edit_file, or apply_patch — they are disabled in this mode. There is no shell access.
 - When you have gathered enough information, present a clear, step-by-step plan to the user. Do NOT execute the plan yourself."""
@@ -4396,7 +4416,7 @@ AGENTIC_PLAN_RUN_BLOCK = """## Read-only planning mode (run)
 You are operating in READ-ONLY PLANNING MODE. Your job is to INSPECT and PLAN, never to change anything.
 
 - You MUST NOT modify, create, delete, move, or overwrite any files, and you MUST NOT change any system state.
-- Only use the tools available to you to read and inspect: read_file, list_directory, glob, grep, fetch_url, diff, git_inspect, kubernetes_cluster_query, path_policy (which paths you may touch), and run_command.
+- Only use the tools available to you to read and inspect: read_file, view_image, list_directory, glob, grep, fetch_url, diff, git_inspect, kubernetes_cluster_query, path_policy (which paths you may touch), and run_command.
 - For run_command, only issue read-only inspection commands (e.g. ls, cat, head, git status, git diff, ps, grep, find). The user is asked to confirm every command before it runs; the one exception is a harmless `curl`/`wget` GET, which may be served by the read-only fetch_url tool without a prompt. Prefer the git_inspect tool over a shell `git` command: it needs no confirmation and cannot mutate anything.
 - Never attempt write_file, run_python, patch, edit_file, or apply_patch — they are disabled in this mode.
 - When you have gathered enough information, present a clear, step-by-step plan to the user. Do NOT execute the plan yourself."""
@@ -4410,7 +4430,7 @@ You may inspect files and run commands, but you must NOT modify the project.
 - The project is mounted READ-ONLY in the command sandbox: writes to it fail with "Read-only file system" (EROFS). The session scratch directory and the sandbox HOME are writable and are the only places to put temporary artifacts.
 - write_file, edit_file, patch and apply_patch are disabled in this preset. There is no way to change project files here — do not try to route around it with a shell command.
 - There is no network in the command sandbox and fetch_url is disabled. Do not attempt downloads or installs. The cluster tool is NOT part of this preset: it inspects a cluster from the harness, which would break the no-network promise. If the task needs it, say so and suggest the `read` preset.
-- Use read_file/list_directory/glob/grep/git_inspect/path_policy to inspect, and run_command/run_python to build, test or execute. Report what you find; state clearly what the user would need to change (a file edit, a grant, or the `work` preset)."""
+- Use read_file/view_image/list_directory/glob/grep/git_inspect/path_policy to inspect, and run_command/run_python to build, test or execute. Report what you find; state clearly what the user would need to change (a file edit, a grant, or the `work` preset)."""
 
 # `scratch` preset block: the plan-like stance with one writable root. The
 # project is read-only, the session scratch dir is the only place to write, and
@@ -9777,6 +9797,16 @@ AGENTIC_TOOL_DEFS = {
             "required": ["file_path"]
         }
     },
+    "view_image": {
+        "description": "Load an image file and attach it to the next step so you can see it. Use this for PNG/JPEG/GIF/WebP images: read_file returns compressed bytes and cannot show the picture. The image is sent to the vision-capable backend. Path relative to CWD; reading outside CWD may prompt for approval.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string", "description": "Image path relative to CWD; absolute paths outside CWD may require approval"}
+            },
+            "required": ["file_path"]
+        }
+    },
     "write_file": {
         "description": "Write text content to a file. Creates subdirectories if needed. Overwrites existing files. For temporary artifacts (build output, test files) use the session scratch dir listed under `## Path access` — it is read+write with no confirmation and wiped at exit; copy anything worth keeping out of it before the session ends.",
         "parameters": {
@@ -9951,7 +9981,7 @@ DESTRUCTIVE_TOOLS = {"write_file", "run_python", "run_command", "patch", "edit_f
 # are refused, not prompted. Everything else (write_file, run_python,
 # run_command, patch, edit_file, apply_patch) is hidden from the prompt/tools
 # API AND denied at the execution backstop.
-PLAN_MODE_TOOLS = {"read_file", "glob", "grep", "list_directory", "fetch_url",
+PLAN_MODE_TOOLS = {"read_file", "view_image", "glob", "grep", "list_directory", "fetch_url",
                    "diff", "kubernetes_cluster_query", "git_inspect", "path_policy"}
 
 # Deeper `/agentic plan run` tier: re-adds run_command, which still asks for
@@ -11695,6 +11725,46 @@ def _tool_handle_read_file(self, args: dict) -> dict:
         return {"success": True, "output": content, "error": None}
     except Exception as e:
         return {"success": False, "output": "", "error": str(e)}
+
+
+def _tool_handle_view_image(self, args: dict) -> dict:
+    """Load an image and queue it for attachment to the next model step.
+
+    The observation itself is text (tool-role messages cannot carry images on
+    most OpenAI-compatible backends); the image payload travels in the private
+    `_view_images` key, which `ToolExecution` turns into a transient user turn.
+    """
+    raw = args["file_path"]
+    filepath, _allowed, _err = _resolve_tool_path(raw, allow_home=True)
+    ctx = self._ctx if self._ctx is not None else (CommandContext() if CommandContext._initialized else None)
+    decision, acl_err = _path_acl_decision(ctx, "read", os.path.realpath(filepath),
+                                           tool="view_image", context=raw, raw_path=raw)
+    if decision == "deny":
+        return {"success": False, "output": "", "error": acl_err or "Path traversal denied"}
+    if not os.path.isfile(filepath):
+        return {"success": False, "output": "", "error": "File not found"}
+    size = os.path.getsize(filepath)
+    if size > MAX_VIEW_IMAGE_BYTES:
+        return {"success": False, "output": "",
+                "error": f"Image is too large ({size} bytes; max {MAX_VIEW_IMAGE_BYTES})"}
+    try:
+        with open(filepath, "rb") as image_file:
+            head = image_file.read(16)
+    except OSError as exc:
+        return {"success": False, "output": "", "error": str(exc)}
+    mime = _image_mime_from_head(head)
+    if mime is None:
+        return {"success": False, "output": "",
+                "error": "Not a supported image (PNG, JPEG, GIF or WebP)"}
+    data = prepare_image_data(filepath)
+    if not data:
+        return {"success": False, "output": "", "error": "Could not read the image"}
+    return {"success": True,
+            "output": (f"[view_image] {raw} ({mime}, {size} bytes) attached "
+                       "for viewing in the next message."),
+            "error": None,
+            "_view_images": [{"path": raw, "data": data, "mime": mime}]}
+
 
 def _read_file_page(filepath: str, raw: str, offset: Optional[int], limit: Optional[int]) -> dict:
     """Read a paged window of lines from a (possibly large) text file.
@@ -14104,6 +14174,7 @@ TOOL_ARG_ALIASES = {
     "read_file": {"file_path": ["file", "path", "filename", "filepath"],
                           "offset": ["start", "start_line", "line"],
                           "limit": ["max_lines", "lines", "count"]},
+    "view_image": {"file_path": ["file", "path", "filename", "filepath", "image"]},
     "write_file": {"file_path": ["file", "path", "filename", "filepath"], "content": ["file_content"]},
     "run_python": {"file_path": ["file", "path", "filename", "filepath"]},
     "run_command": {"command": ["cmd", "shell"]},
@@ -16015,6 +16086,7 @@ class ToolRegistry:
         self._handlers = {
             "fetch_url": _tool_handle_fetch_url,
             "read_file": _tool_handle_read_file,
+            "view_image": _tool_handle_view_image,
             "write_file": _tool_handle_write_file,
             "list_directory": _tool_handle_list_directory,
             "glob": _tool_handle_glob,
@@ -16785,6 +16857,43 @@ class RequestBuilder:
         return -1
 
     @staticmethod
+    def _content_parts_without_images(content: object) -> list:
+        """Return content parts with images removed and nested text lists flattened.
+
+        The first request turns a user message's string content into a parts
+        list (`_inject_images_into_messages`). The same conversation is sent
+        again by the agentic finalizer, and the old code wrapped that list in a
+        new `{"type": "text", "text": [...]}` part — Strata rejects the payload
+        with `content[0].text must be a string`. This keeps repeated injection
+        idempotent and repairs a list nested by the old behaviour.
+        """
+        if not isinstance(content, list):
+            return [{"type": "text", "text": content or "Describe this image"}]
+        parts = []
+        for part in content:
+            if not isinstance(part, dict):
+                parts.append({"type": "text", "text": str(part)})
+                continue
+            kind = part.get("type")
+            if kind == "image_url":
+                continue
+            if kind == "text" and isinstance(part.get("text"), list):
+                parts.extend(RequestBuilder._content_parts_without_images(
+                    part["text"]))
+                continue
+            if kind == "text":
+                text = part.get("text")
+                if isinstance(text, str) and text:
+                    parts.append(part)
+                elif isinstance(text, str):
+                    parts.append({"type": "text", "text": "Describe this image"})
+                elif text is not None:
+                    parts.append({"type": "text", "text": str(text)})
+                continue
+            parts.append(part)
+        return parts
+
+    @staticmethod
     def _inject_images_into_messages(messages: list[Message], images: Optional[list], backend: str) -> None:
         """Inject image data into the last real user message, mutating in-place.
 
@@ -16796,7 +16905,9 @@ class RequestBuilder:
         Ollama backend: sets the message's `images` list.
         OpenAI-compatible backends (llamacpp, lmstudio, strata): embeds images
         as content parts with data:image URIs. `_system_nudge` messages are
-        skipped so a trailing nudge never steals the attachments.
+        skipped so a trailing nudge never steals the attachments. The injection
+        is idempotent: an already-list content keeps its text and replaces its
+        image parts instead of nesting the list under a new text part.
         """
         if not images or not messages:
             return
@@ -16804,10 +16915,13 @@ class RequestBuilder:
         if idx < 0:
             return
         if backend == "ollama":
-            messages[idx]["images"] = images
+            messages[idx]["images"] = (
+                list(images) if isinstance(images, (list, tuple)) else [images])
         else:
-            text = messages[idx].get("content", "")
-            content_parts = [{"type": "text", "text": text or "Describe this image"}]
+            content_parts = RequestBuilder._content_parts_without_images(
+                messages[idx].get("content", ""))
+            if not content_parts:
+                content_parts = [{"type": "text", "text": "Describe this image"}]
             for img in images:
                 mime = guess_image_mime(img)
                 content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/{mime};base64,{img}"}})
@@ -21561,6 +21675,29 @@ class StepFeedback:
 # sites and for the tests that stub them.
 
 
+def _append_viewed_images(messages: list, images: list, ctx: object) -> None:
+    """Append one transient user turn carrying images loaded by `view_image`.
+
+    A tool-role message is text-only on most OpenAI-compatible backends, so the
+    image payload is attached to a following user message. The message is
+    tagged `_system_nudge` so the agentic persistence filter keeps base64 data
+    out of the stored session; the current ReAct state still sees it.
+    """
+    if not images:
+        return
+    paths = ", ".join(str(img.get("path") or "?") for img in images)
+    content = (f"[view_image] Attached image(s), in call order: {paths}. "
+               "Use the picture(s) to answer; describe what you see.")
+    image_msg = {"role": "user", "content": content}
+    backend = getattr(ctx, "backend", "") or "llamacpp"
+    RequestBuilder._inject_images_into_messages(
+        [image_msg], [img.get("data", "") for img in images], backend)
+    image_msg["_system_nudge"] = True
+    # Deliberately not stamped: `stamp_tokens` counts only text parts, while
+    # the calculate_context_tokens fallback counts each image_url part.
+    messages.append(image_msg)
+
+
 class ToolExecution:
     """Run tool calls and append their results to the conversation."""
 
@@ -21570,6 +21707,7 @@ class ToolExecution:
         self.ctx = ctx
         self.tool_registry = tool_registry
         self.parser = parser
+        self._pending_view_images = []
 
     # === Running ===
     def run_single(self, tool_name: str, tool_args: dict, iteration: int,
@@ -21595,6 +21733,9 @@ class ToolExecution:
 
         t_start = time.time()
         result = self.tool_registry.execute(tool_name, tool_args)
+        view_images = result.pop("_view_images", None)
+        if view_images:
+            self._pending_view_images.extend(view_images)
         # A1: the registry already fed ctx.session_access; keep the per-call
         # summary for the JSONL entry and out of the observation.
         access = result.pop("_access", None)
@@ -21659,6 +21800,7 @@ class ToolExecution:
         """
         observations = []
         raw_observations = []
+        self._pending_view_images = []
         abort_loop = False
         final_answer = ""
         for tool_call in tool_calls:
@@ -21841,6 +21983,8 @@ class ToolExecution:
             note = {'role': 'user', 'content': f"Tool result:\n{combined}"}
             messages.append(note)
             self._stamp(note)
+        _append_viewed_images(messages, self._pending_view_images, self.ctx)
+        self._pending_view_images = []
 
     # === Observation sizing ===
     @staticmethod
@@ -22159,6 +22303,7 @@ class AgenticFinalizer:
             True if any tool ran (so the caller can re-enter the loop).
         """
         stream_observations = []
+        view_images = []
         for stream_tc in stream_tool_calls:
             tool_name = stream_tc["tool"]
             tool_args = stream_tc.get("arguments", {})
@@ -22167,6 +22312,9 @@ class AgenticFinalizer:
             sys.stderr.flush()
             t_start = time.time()
             result = host.tool_registry.execute(tool_name, tool_args)
+            images = result.pop("_view_images", None)
+            if images:
+                view_images.extend(images)
             if not result["success"] and "Cancelled" in (result.get("error") or ""):
                 print(colorize("[Agentic] Streaming tool sequence cancelled by user, aborting.", 'warning'), file=sys.stderr)
                 break
@@ -22182,6 +22330,7 @@ class AgenticFinalizer:
 
         self.append_stream_observations(
             host, response, stream_tool_calls_out, stream_observations, send_tools_api)
+        _append_viewed_images(host.messages, view_images, host.ctx)
         print()
         return bool(stream_observations)
 

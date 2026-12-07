@@ -9,12 +9,14 @@ import json
 import time
 import shlex
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
 import contextlib
 import types
 import unittest
+import zlib
 from unittest.mock import patch, MagicMock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -23,6 +25,18 @@ import ollamaquery2 as q
 OLLAMA_HOST = os.environ.get('OLLAMA_HOST', 'http://127.0.0.1:11434')
 LLAMACPP_HOST = os.environ.get('LLAMACPP_HOST', 'http://127.0.0.1:8080')
 STRATA_HOST = os.environ.get('STRATA_HOST', 'http://127.0.0.1:8080')
+
+
+def _tiny_png_bytes() -> bytes:
+    """Return a valid 1x1 RGB PNG (solid red) for image-tool tests."""
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (struct.pack('>I', len(data)) + tag + data
+                + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff))
+    raw = b'\x00' + bytes([220, 40, 40])
+    return (b'\x89PNG\r\n\x1a\n'
+            + chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(raw))
+            + chunk(b'IEND', b''))
 
 # The UDP stub-resolver end-to-end test is by far the slowest in the suite: the
 # model generates a C DNS resolver, compiles it, and walks a name, which costs
@@ -339,6 +353,49 @@ class TestToolRegistry(unittest.TestCase):
             self.ctx.plan_mode = False
             if os.path.exists(testfile):
                 os.unlink(testfile)
+
+    def test_view_image_is_in_the_plan_surface(self):
+        self.ctx.plan_mode = True
+        try:
+            block = self.reg.get_system_prompt_block()
+            self.assertIn("### view_image", block)
+            names = {t["function"]["name"] for t in self.reg.openai_tools_spec()}
+            self.assertIn("view_image", names)
+        finally:
+            self.ctx.plan_mode = False
+
+    def test_view_image_attaches_a_valid_png(self):
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
+            path = os.path.join(tmp, "red.png")
+            with open(path, "wb") as f:
+                f.write(_tiny_png_bytes())
+            result = self.reg.execute("view_image", {"file_path": path})
+        self.assertTrue(result["success"], msg=result.get("error"))
+        images = result.pop("_view_images")
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0]["mime"], "png")
+        self.assertEqual(images[0]["path"], path)
+        self.assertTrue(images[0]["data"].startswith("iVBOR"))
+        self.assertIn("attached for viewing", result["output"])
+
+    def test_view_image_rejects_a_text_file(self):
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
+            path = os.path.join(tmp, "not-an-image.txt")
+            with open(path, "w") as f:
+                f.write("hello")
+            result = self.reg.execute("view_image", {"file_path": path})
+        self.assertFalse(result["success"])
+        self.assertIn("Not a supported image", result["error"])
+
+    def test_view_image_rejects_an_oversized_file(self):
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
+            path = os.path.join(tmp, "red.png")
+            with open(path, "wb") as f:
+                f.write(_tiny_png_bytes())
+            with patch.object(q, "MAX_VIEW_IMAGE_BYTES", 10):
+                result = self.reg.execute("view_image", {"file_path": path})
+        self.assertFalse(result["success"])
+        self.assertIn("too large", result["error"])
 
     def test_plan_mode_run_command_denied_strict(self):
         """Strict plan mode has no shell: run_command is denied, never prompted."""
@@ -3400,6 +3457,27 @@ class TestAgenticStreamObservations(unittest.TestCase):
         self.assertEqual(len(assistant_msgs), 1)
         self.assertEqual(assistant_msgs[0]['content'], "Streamed answer")
 
+    def test_finalizer_attaches_viewed_images(self):
+        """A view_image call in the final stream must reach the next turn."""
+        self.loop.messages = []
+        self.ctx.backend = "strata"
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
+            path = os.path.join(tmp, "red.png")
+            with open(path, "wb") as f:
+                f.write(_tiny_png_bytes())
+            used = self.loop._agentic_runner().execute_stream_tool_calls(
+                self.loop,
+                [{"tool": "view_image", "arguments": {"file_path": path}}],
+                [], "", False)
+        self.assertTrue(used)
+        last = self.loop.messages[-1]
+        self.assertEqual(last["role"], "user")
+        self.assertTrue(last.get("_system_nudge"))
+        parts = last["content"]
+        self.assertEqual([p["type"] for p in parts], ["text", "image_url"])
+        self.assertTrue(parts[1]["image_url"]["url"].startswith(
+            "data:image/png;base64,"))
+
 
 class TestAgenticFinalStreamSystemPrompt(unittest.TestCase):
     """The final stream must reuse the wire prompt the ReAct step saw.
@@ -5206,6 +5284,32 @@ class TestToolExecutionExtraction(unittest.TestCase):
         self.assertEqual(messages[0]["role"], "assistant")
         self.assertTrue(messages[1]["content"].startswith("Tool result:"))
 
+    def test_view_image_appends_a_transient_image_turn(self):
+        self.ctx.backend = 'strata'
+        registry = q.ToolRegistry(ctx=self.ctx)
+        self.ctx.auto_confirm = True
+        executor = q.ToolExecution(self.ctx, registry, q.ToolCallParser(self.ctx))
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
+            path = os.path.join(tmp, "red.png")
+            with open(path, "wb") as f:
+                f.write(_tiny_png_bytes())
+            with patch.object(q.CommandContext, "tokenize", return_value=5):
+                run = executor.run_single(
+                    "view_image", {"file_path": path}, 1, None, [])
+                messages = []
+                executor.append_messages(
+                    messages, "", [],
+                    [{"tool": "view_image",
+                      "arguments": {"file_path": path}}],
+                    [run["observation"]], [run["raw"]], False)
+        self.assertEqual(messages[-1]["role"], "user")
+        self.assertTrue(messages[-1].get("_system_nudge"))
+        parts = messages[-1]["content"]
+        self.assertEqual([p["type"] for p in parts], ["text", "image_url"])
+        self.assertTrue(parts[1]["image_url"]["url"].startswith(
+            "data:image/png;base64,"))
+        self.assertNotIn("iVBOR", run["observation"])
+
     def test_parse_calls_accepts_text_xml_tool_call(self):
         """The execution seam reaches the XML fallback, not just has_tool_call."""
         executor = q.ToolExecution(self.ctx, None, q.ToolCallParser(self.ctx))
@@ -6735,42 +6839,45 @@ class TestAgenticStanceLine(unittest.TestCase):
 
     def test_off_idle_defaults(self):
         line = q.agentic_stance_line(self._ctx(), "host")
-        for part in ("Agentic=off", "tools=all(15)", "paths=home",
+        for part in ("Agentic=off",
+                     f"tools=all({len(q.AGENTIC_TOOL_DEFS)})", "paths=home",
                      "shell=gate", "approve=ask", "sandbox=host"):
             self.assertIn(part, line)
 
     def test_work_bwrap_auto(self):
         line = q.agentic_stance_line(
             self._ctx("work", auto=True), "bwrap")
-        for part in ("tools=all(15)", "paths=home", "shell=bwrap",
-                     "approve=auto", "sandbox=bwrap"):
+        for part in (f"tools=all({len(q.AGENTIC_TOOL_DEFS)})", "paths=home",
+                     "shell=bwrap", "approve=auto", "sandbox=bwrap"):
             self.assertIn(part, line)
 
     def test_read_plan_is_cwd_and_no_shell(self):
         line = q.agentic_stance_line(
             self._ctx("read", plan=True), "host")
-        for part in ("tools=9/15", "paths=cwd", "shell=off",
-                     "approve=plan", "sandbox=host"):
+        for part in (f"tools={len(q.PLAN_MODE_TOOLS)}/{len(q.AGENTIC_TOOL_DEFS)}",
+                     "paths=cwd", "shell=off", "approve=plan", "sandbox=host"):
             self.assertIn(part, line)
 
     def test_plan_run_adds_the_shell_without_confining_paths(self):
         line = q.agentic_stance_line(
             self._ctx("read", plan=True, plan_run=True), "host")
-        for part in ("tools=10/15", "paths=home", "shell=gate",
-                     "approve=ask"):
+        for part in (f"tools={len(q.PLAN_MODE_RUN_TOOLS)}/{len(q.AGENTIC_TOOL_DEFS)}",
+                     "paths=home", "shell=gate", "approve=ask"):
             self.assertIn(part, line)
 
     def test_exec_is_cwd_and_bwrap(self):
         line = q.agentic_stance_line(
             self._ctx("exec", auto=True), "bwrap")
-        for part in ("tools=9/15", "paths=cwd", "shell=bwrap",
-                     "approve=auto", "sandbox=bwrap"):
+        for part in (f"tools={len(q.EXEC_MODE_TOOLS)}/{len(q.AGENTIC_TOOL_DEFS)}",
+                     "paths=cwd", "shell=bwrap", "approve=auto",
+                     "sandbox=bwrap"):
             self.assertIn(part, line)
 
     def test_subset_reduces_tools_and_can_hide_the_shell(self):
-        line = q.agentic_stance_line(
-            self._ctx("work", subset={"read_file"}), "host")
-        for part in ("tools=1/15", "shell=off"):
+        ctx = self._ctx("work", subset={"read_file"})
+        line = q.agentic_stance_line(ctx, "host")
+        for part in (f"tools={len(ctx.agentic_tool_subset)}/{len(q.AGENTIC_TOOL_DEFS)}",
+                     "shell=off"):
             self.assertIn(part, line)
 
     def test_status_prints_the_axes_line(self):
@@ -6789,7 +6896,7 @@ class TestAgenticStanceLine(unittest.TestCase):
             loop._print_agentic_status()
         out = sink.getvalue()
         self.assertIn("Agentic=off", out)
-        self.assertIn("tools=all(15)", out)
+        self.assertIn(f"tools=all({len(q.AGENTIC_TOOL_DEFS)})", out)
         self.assertIn("paths=home", out)
         self.assertIn("shell=gate", out)
         self.assertIn("approve=ask", out)

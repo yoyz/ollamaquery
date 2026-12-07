@@ -138,23 +138,24 @@ folded. Tab completion on `/resume ` offers every saved slug and id. The newest
 
 `/agentic on` enables a ReAct loop with tool access:
 
-| Tool                       | Description                                                                                            |
-| -------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `fetch_url`                | Fetch URL to text                                                                                      |
-| `read_file`                | Read file (max 100KB)                                                                                  |
-| `write_file`               | Write file                                                                                             |
-| `list_directory`           | List directory contents                                                                                |
-| `glob`                     | Find files by pattern                                                                                  |
-| `grep`                     | Search file contents with a regex (case-insensitive; recursive searches skip `.git`; capped output)    |
-| `run_python`               | Execute Python 3 code                                                                                  |
-| `run_command`              | Execute shell command (120s timeout)                                                                   |
-| `diff`                     | Unified diff between files                                                                             |
-| `patch`                    | Apply unified diff                                                                                     |
-| `edit_file`                | Precise string replacement                                                                             |
-| `apply_patch`              | Apply diff with file headers                                                                           |
-| `kubernetes_cluster_query` | Read-only OpenShift/Kubernetes cluster consultation (online `oc`/`kubectl`, offline `omc` must-gather) |
+| Tool                       | Description                                                                                                                                                       |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fetch_url`                | Fetch URL to text                                                                                                                                                 |
+| `read_file`                | Read file (max 100KB)                                                                                                                                             |
+| `write_file`               | Write file                                                                                                                                                        |
+| `list_directory`           | List directory contents                                                                                                                                           |
+| `glob`                     | Find files by pattern                                                                                                                                             |
+| `grep`                     | Search file contents with a regex (case-insensitive; recursive searches skip `.git`; capped output)                                                               |
+| `run_python`               | Execute Python 3 code                                                                                                                                             |
+| `run_command`              | Execute shell command (120s timeout)                                                                                                                              |
+| `diff`                     | Unified diff between files                                                                                                                                        |
+| `patch`                    | Apply unified diff                                                                                                                                                |
+| `edit_file`                | Precise string replacement                                                                                                                                        |
+| `apply_patch`              | Apply diff with file headers                                                                                                                                      |
+| `kubernetes_cluster_query` | Read-only OpenShift/Kubernetes cluster consultation (online `oc`/`kubectl`, offline `omc` must-gather)                                                            |
 | `git_inspect`              | Read-only git inspection: `status`, `diff`, `diff_staged`, `diff_head`, `log` (any ref, path-scoped, renames followed), `show`, `blame -L` (fixed argv, no shell) |
-| `path_policy`              | Read-only: the session path map (allowed / needs confirmation / forbidden), or the verdict for one path — no filesystem access, no prompt |
+| `path_policy`              | Read-only: the session path map (allowed / needs confirmation / forbidden), or the verdict for one path — no filesystem access, no prompt                         |
+| `view_image`               | Load an image (PNG/JPEG/GIF/WebP) and attach it to the next step so the model can see it                                                                          |
 
 Subcommands: `/agentic on|off|full`, `preset [read|scratch|exec|work|trusted]`, `plan [on|off|run]`, `sandbox [host|container|bwrap|status|net shared|none|reset]`, `policy`, `tools [<list>|+n|-n|none|reset]`, `auto`, `verbose`, `thinking`, `trace`, `log`, `lazytool`, `acl`, `scratch [path|list|clear|keep on|off]`, `files [list|reset]`, `iterations <N>`, `timeout <N>`, `logretention <days>`, `status`.
 
@@ -163,7 +164,9 @@ The model is steered to use the **dedicated file tools** (`read_file`, `write_fi
 `head`, `sed -i`, `echo >`, `find`): they are path-ACL checked, their output is not cut
 off by the generic observation cap (`read_file` pages large files and returns a `next`
 offset), and they always act on the host project — including in sandbox mode, where a
-shell `cat` would read the container's copy. `run_command` stays for what it is good at:
+shell `cat` would read the container's copy. `view_image` is the image counterpart: it
+attaches a PNG/JPEG/GIF/WebP picture to the next step for a vision-capable model;
+`read_file` only returns its compressed bytes. `run_command` stays for what it is good at:
 compilers, builds, tests, binaries, system inspection.
 
 **Your profile stays.** `-P teacher` (or a custom system prompt) is **composed** with
@@ -173,7 +176,7 @@ user configuration, the protocol is mechanics. `/agentic off` restores the perso
 alone, and `/promptshow system` shows the composed prompt that is actually sent.
 
 `/agentic plan` enables read-only planner mode. The default (strict) tier restricts
-the tool surface to `read_file`, `glob`, `grep`, `list_directory`, `fetch_url`,
+the tool surface to `read_file`, `view_image`, `glob`, `grep`, `list_directory`, `fetch_url`,
 `diff`, `kubernetes_cluster_query`, `git_inspect`, and `path_policy`, with **no shell**, and
 confines every path to the current working directory — requests outside it (e.g.
 `read_file /home/...`) are refused outright, never prompted. `/agentic plan run`

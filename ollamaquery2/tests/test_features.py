@@ -1757,6 +1757,84 @@ class TestImageHandling(unittest.TestCase):
             os.unlink(fname)
 
 
+class TestImageInjectionIdempotence(unittest.TestCase):
+    """Repeated injection must not nest content parts (Strata 400)."""
+
+    def _inject(self, messages, images=('AAAA',), backend='strata'):
+        q.RequestBuilder._inject_images_into_messages(
+            messages, list(images), backend)
+
+    def test_second_injection_keeps_text_a_string(self):
+        messages = [{'role': 'user', 'content': 'et maintenant ?'}]
+        self._inject(messages)
+        self._inject(messages)
+        content = messages[0]['content']
+        self.assertEqual(content[0],
+                         {'type': 'text', 'text': 'et maintenant ?'})
+        self.assertIsInstance(content[0]['text'], str)
+        images = [p for p in content if p.get('type') == 'image_url']
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0]['image_url']['url'],
+                         'data:image/jpeg;base64,AAAA')
+
+    def test_payload_built_twice_stays_valid(self):
+        ctx = _fresh_ctx()
+        builder = q.RequestBuilder(ctx)
+        messages = [{'role': 'user', 'content': 'hi'}]
+        builder.build_request_payload(
+            messages, 'strata-model', 'strata', stream_enabled=True,
+            images=['AAAA'])
+        payload = builder.build_request_payload(
+            messages, 'strata-model', 'strata', stream_enabled=True,
+            images=['AAAA'])
+        content = payload['messages'][0]['content']
+        self.assertEqual(content[0], {'type': 'text', 'text': 'hi'})
+        self.assertEqual(len(content), 2)
+
+    def test_new_image_replaces_the_stale_one(self):
+        messages = [{'role': 'user', 'content': 'hi'}]
+        self._inject(messages, ['AAAA'])
+        self._inject(messages, ['BBBB'])
+        content = messages[0]['content']
+        images = [p for p in content if p.get('type') == 'image_url']
+        self.assertEqual(len(images), 1)
+        self.assertIn('BBBB', images[0]['image_url']['url'])
+        self.assertNotIn('AAAA', str(content))
+
+    def test_nested_text_list_from_old_bug_is_flattened(self):
+        messages = [{'role': 'user', 'content': [
+            {'type': 'text', 'text': [
+                {'type': 'text', 'text': 'old text'},
+                {'type': 'image_url',
+                 'image_url': {'url': 'data:image/jpeg;base64,OLD'}},
+            ]},
+            {'type': 'image_url',
+             'image_url': {'url': 'data:image/jpeg;base64,OLD2'}},
+        ]}]
+        self._inject(messages, ['NEW'])
+        content = messages[0]['content']
+        self.assertEqual(content[0], {'type': 'text', 'text': 'old text'})
+        self.assertIsInstance(content[0]['text'], str)
+        images = [p for p in content if p.get('type') == 'image_url']
+        self.assertEqual(len(images), 1)
+        self.assertIn('NEW', images[0]['image_url']['url'])
+
+    def test_empty_content_list_gets_a_text_placeholder(self):
+        messages = [{'role': 'user', 'content': []}]
+        self._inject(messages)
+        content = messages[0]['content']
+        self.assertEqual(content[0],
+                         {'type': 'text', 'text': 'Describe this image'})
+        self.assertEqual(len(content), 2)
+
+    def test_ollama_images_key_is_replaced(self):
+        messages = [{'role': 'user', 'content': 'hi'}]
+        self._inject(messages, ['AAAA'], backend='ollama')
+        self._inject(messages, ['BBBB'], backend='ollama')
+        self.assertEqual(messages[0]['images'], ['BBBB'])
+        self.assertEqual(messages[0]['content'], 'hi')
+
+
 class TestImageCommand(unittest.TestCase):
     """/image command handler."""
 
