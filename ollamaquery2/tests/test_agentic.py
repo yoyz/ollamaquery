@@ -5068,6 +5068,26 @@ class TestParseXmlToolCalls(unittest.TestCase):
         self.assertEqual(self.parser.parse_tool_calls(text),
                          [{"tool": "list_directory", "arguments": {"path": "/tmp"}}])
 
+    def test_qwen4_alias_parameter_is_kept(self):
+        """Qwen4 emits both `file_path` and `path`; the fallback keeps both.
+
+        This is the exact block from the `/agentic plan` + `/agentic thinking`
+        report (`docs/bp/shared_networks.md`): the model listed the same path
+        under both spellings. The tool layer resolves `file_path` first.
+        """
+        text = (
+            "<tool_call>\n<function=read_file>\n"
+            "<parameter=limit>\n60\n</parameter>\n"
+            "<parameter=file_path>\ndocs/bp/shared_networks.md\n</parameter>\n"
+            "<parameter=path>\ndocs/bp/shared_networks.md\n</parameter>\n"
+            "</function>\n</tool_call>")
+        self.assertEqual(
+            self.parser.parse_tool_calls(text),
+            [{"tool": "read_file",
+              "arguments": {"limit": 60,
+                            "file_path": "docs/bp/shared_networks.md",
+                            "path": "docs/bp/shared_networks.md"}}])
+
     def test_strict_rejects_xml_embedded_in_prose(self):
         text = "I will inspect that.\n" + self.XML + "\nThen I will summarize."
         self.assertEqual(self.parser.parse_tool_calls(text), [])

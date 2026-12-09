@@ -1475,6 +1475,85 @@ class TestHy4Profile(unittest.TestCase):
             self.assertNotIn(key, payload)
 
 
+class TestQwen4Profile(unittest.TestCase):
+    """Qwen4 must use native tools and its own reasoning profile.
+
+    Qwen4's chat template renders tools in its XML dialect
+    (`<tool_call><function=…>`); Strata translates that to native tool_calls
+    only when the request carries the native `tools` array. Served the inline
+    JSON protocol, the model eventually reverts to its trained XML, and
+    `/agentic thinking` streams the raw call as content before the text
+    fallback executes it. The template also declares reasoning_effort
+    xhigh/high/low/off (no medium) and preserve_thinking (default true).
+    """
+
+    def setUp(self):
+        self.ctx = m.CommandContext()
+        self._saved = (self.ctx.backend, self.ctx.base_url, self.ctx.model,
+                       self.ctx.agentic_mode, self.ctx.context_window_size,
+                       self.ctx.max_output_tokens)
+        self.ctx.backend = 'strata'
+        self.ctx.base_url = 'http://127.0.0.1:1'
+        self.ctx.model = 'qwen4-35b-a3b-ud-q4_k_m'
+        self.ctx.agentic_mode = True
+        self.ctx.context_window_size = 1048576
+        self.ctx.max_output_tokens = m.DEFAULT_MAX_OUTPUT_TOKENS
+        self.loop = m.ChatLoop(self.ctx)
+
+    def tearDown(self):
+        (self.ctx.backend, self.ctx.base_url, self.ctx.model,
+         self.ctx.agentic_mode, self.ctx.context_window_size,
+         self.ctx.max_output_tokens) = self._saved
+
+    def test_native_tool_format(self):
+        for alias in ('qwen4-35b-a3b-ud-q4_k_m', 'Qwen4-35B', 'qwen4'):
+            self.assertEqual(m.get_tool_format(alias), 'openai', alias)
+
+    def test_sampling_profile(self):
+        params = m.get_inference_params('qwen4-35b-a3b-ud-q4_k_m')
+        self.assertEqual(params['temperature'], 1.0)
+        self.assertEqual(params['top_p'], 0.95)
+        self.assertEqual(params['top_k'], 20)
+
+    def test_prompt_uses_tools_array_not_inline_defs(self):
+        content, tools, send_tools_api = self.loop._agentic_prompt_and_tools()
+        self.assertTrue(send_tools_api)
+        self.assertIsNotNone(tools)
+        self.assertEqual(len(tools), len(m.AGENTIC_TOOL_DEFS))
+        self.assertNotIn('"name": "read_file"', content)
+        self.assertIn(m.AGENTIC_FORMAT_NATIVE, content)
+
+    def test_strata_payload_carries_the_profile(self):
+        params = m.get_inference_params(self.ctx.model)
+        payload = m.RequestBuilder(self.ctx).build_request_payload(
+            [{'role': 'user', 'content': 'hi'}], self.ctx.model,
+            self.ctx.backend, stream_enabled=True, **params)
+        self.assertEqual(payload['temperature'], 1.0)
+        self.assertEqual(payload['top_p'], 0.95)
+        self.assertEqual(payload['top_k'], 20)
+
+    def test_reasoning_capability_excludes_medium(self):
+        options, _note = m.get_reasoning_capability(self.ctx.model)
+        self.assertEqual(options, ['off', 'on', 'low', 'high'])
+        self.assertNotIn('medium', options)
+
+    def test_reasoning_medium_is_not_sent(self):
+        """`medium` would raise inside Qwen4's template, so the command refuses."""
+        self.ctx.reasoning_effort = None
+        sink = io.StringIO()
+        with contextlib.redirect_stderr(sink):
+            self.loop.run_handle_reasoning('/reasoning medium')
+        self.assertIsNone(self.ctx.reasoning_effort)
+        self.assertIn('does not support effort', sink.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.loop.run_handle_reasoning('/reasoning high')
+        self.assertEqual(self.ctx.reasoning_effort, 'high')
+
+    def test_preserve_thinking_is_supported_and_on_by_default(self):
+        self.assertTrue(m.supports_preserve_thinking(self.ctx.model))
+        self.assertTrue(m.preserve_thinking_default(self.ctx.model))
+
+
 class TestCloudSamplingParams(unittest.TestCase):
     """Cloud OpenAI-compatible endpoints get only OpenAI sampling fields.
 
@@ -1628,6 +1707,14 @@ class TestReasoningSupport(unittest.TestCase):
         self.assertIn('on by default', s['note'])
         self.assertIn('xhigh', s['note'])
 
+    def test_qwen4_has_low_high_but_no_medium(self):
+        for model in ('qwen4-35b-a3b-ud-q4_k_m', 'Qwen4-35B'):
+            s = m.ModelQuery.reasoning_support(model, 'strata')
+            self.assertEqual(s['options'], ['off', 'on', 'low', 'high'],
+                             msg=model)
+            self.assertIn('on by default', s['note'])
+            self.assertNotIn('medium', s['options'])
+
     def test_qwen3_coder_is_non_thinking(self):
         s = m.ModelQuery.reasoning_support('qwen3-coder:30b', 'ollama')
         self.assertFalse(s['supported'])
@@ -1665,7 +1752,7 @@ class TestReasoningSupport(unittest.TestCase):
 
 
 class TestPreserveThinking(unittest.TestCase):
-    """preserve_thinking support (Qwen3.6/3.8) + payload wiring."""
+    """preserve_thinking support (Qwen3.6/3.8/4) + payload wiring."""
 
     def _payload(self, backend, model, value):
         mq = m.ModelQuery('http://x', backend)
@@ -1675,11 +1762,13 @@ class TestPreserveThinking(unittest.TestCase):
     def test_supports_qwen36_and_38(self):
         self.assertTrue(m.supports_preserve_thinking('qwen3.6-27b'))
         self.assertTrue(m.supports_preserve_thinking('Qwen3.8-27B'))
+        self.assertTrue(m.supports_preserve_thinking('qwen4-35b-a3b'))
         self.assertFalse(m.supports_preserve_thinking('qwen3.5-35b-a3b'))
         self.assertFalse(m.supports_preserve_thinking('qwen3:8b'))
 
     def test_model_defaults(self):
         self.assertIs(m.preserve_thinking_default('Qwen3.8-27B'), True)
+        self.assertIs(m.preserve_thinking_default('qwen4-35b-a3b'), True)
         self.assertIs(m.preserve_thinking_default('qwen3.6-27b'), False)
         self.assertIsNone(m.preserve_thinking_default('qwen3.5-9b'))
 

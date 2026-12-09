@@ -4473,6 +4473,13 @@ TOOL_FORMAT_REGISTRY = [
     # Send the native `tools` array so the template is used as trained — the
     # inline JSON protocol produces `:opensource` tag garbage instead.
     ("hy4", "openai"),
+    # Qwen4's template also renders tools in its own XML dialect
+    # (`<tool_call><function=…>`). Strata turns that into native tool_calls
+    # only when the request carries the native `tools` array; served the inline
+    # JSON protocol, the model eventually reverts to its trained XML and the
+    # raw call is streamed as content in `/agentic thinking` before the text
+    # fallback executes it.
+    ("qwen4", "openai"),
     ("qwen3.5", "openai"),
     ("qwen3", "openai"),
     ("granite4", "openai"),
@@ -4652,6 +4659,22 @@ MODEL_INFERENCE_PARAMS_REGISTRY = {
         "presence_penalty": 0.0,
         "repeat_penalty": 1.0,
     },
+    "qwen4": {
+        # Source: Strata `/props` for qwen4-35b-a3b-ud-q4_k_m
+        # (default_generation_settings.params):
+        #   temperature = 1.0, top_p = 0.95, top_k = 20
+        # Qwen4 is a reasoning checkpoint (thinking on by default, effort
+        # "high") with its own XML tool dialect; like Qwen3.8, it is
+        # over-constrained by the generic 0.7/0.9/top_k 40 profile. The
+        # template accepts reasoning_effort xhigh/high/low/off and
+        # preserve_thinking (default true), see /props chat_template_caps.
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0,
+    },
     "qwen3.8": {
         # Source: the checkpoint's own GGUF metadata (verified on
         # Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf, shard 1):
@@ -4810,6 +4833,12 @@ DEFAULT_INFERENCE_PARAMS = {
 REASONING_CAPABILITY_REGISTRY = {
     "qwen3-coder": ([], "non-thinking coding model (no reasoning phase)"),
     "qwq": (["on"], "always-thinking; cannot be disabled"),
+    # Qwen4's template accepts reasoning_effort xhigh/high/low/off (see
+    # `chat_template_kwargs` in Strata `/props`); the harness exposes
+    # low/high only, because it never sends xhigh and the template rejects
+    # "medium" with an exception.
+    "qwen4": (["off", "on", "low", "high"],
+              "thinking on by default; effort low/high; preserve_thinking on"),
     "qwen3.8": (["off", "on", "low", "medium", "high"],
                 "thinking on by default; effort low/medium/high (high->xhigh); "
                 "preserve_thinking on"),
@@ -4842,8 +4871,8 @@ def get_reasoning_capability(model_name: str) -> Optional[tuple]:
 
 # Model families that support `preserve_thinking` (retaining reasoning traces
 # from historical assistant turns). Qwen3.6 supports it as an opt-in; Qwen3.8
-# enables it by default server-side. Qwen3.5 and older do not expose it.
-PRESERVE_THINKING_FAMILIES = ("qwen3.6", "qwen3.7", "qwen3.8")
+# and Qwen4 enable it by default server-side. Qwen3.5 and older do not expose it.
+PRESERVE_THINKING_FAMILIES = ("qwen3.6", "qwen3.7", "qwen3.8", "qwen4")
 
 
 def supports_preserve_thinking(model_name: str) -> bool:
@@ -4872,6 +4901,8 @@ def preserve_thinking_default(model_name: str) -> Optional[bool]:
         True (default on), False (default off), or None when unknown/unsupported.
     """
     lower = (model_name or "").lower()
+    if "qwen4" in lower:
+        return True
     if "qwen3.8" in lower:
         return True
     if "qwen3.6" in lower or "qwen3.7" in lower:
@@ -25354,6 +25385,15 @@ class ChatLoop:
             self._print_reasoning_support()
             return False
         if val in ('low', 'medium', 'high'):
+            support = self.query_handler.reasoning_support(
+                self.ctx.model, self.ctx.backend)
+            if support['supported'] and val not in support['options']:
+                # The registry lists the tokens the template actually accepts.
+                # Sending an unsupported one is not always a harmless no-op:
+                # Qwen4's Jinja template raises on "medium". The warning says
+                # "ignored", so keep the previous effort instead of sending it.
+                self._warn_if_reasoning_unsupported(val)
+                return False
             self.ctx.force_no_thinking = False
             self.ctx.reasoning_effort = val
             print(colorize(f"[Reasoning effort: {val}]", 'info'), file=sys.stderr)
