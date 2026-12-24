@@ -1944,6 +1944,53 @@ class TestBuildPrompt(unittest.TestCase):
         self.loop.executor.mode = "none"
         self.assertTrue(self.loop.run_build_prompt("localhost").startswith("[agentic] "))
 
+    def test_reasoning_label_in_prompt(self):
+        """The prompt shows the effective reasoning state, per family."""
+        self.ctx.model = "qwen4-35b-a3b-ud-q4_k_m"
+        self.ctx.backend = "strata"
+        prompt = self.loop.run_build_prompt("localhost")
+        self.assertIn("[reasoning:default]", prompt)
+        self.ctx.reasoning_effort = "high"
+        self.assertIn("[reasoning:high]", self.loop.run_build_prompt("localhost"))
+        self.ctx.reasoning_effort = None
+        self.ctx.force_no_thinking = True
+        self.assertIn("[reasoning:off]", self.loop.run_build_prompt("localhost"))
+
+    def test_reasoning_label_model_specific_fallbacks(self):
+        self.ctx.backend = "llamacpp"
+        self.ctx.model = "qwen3-coder:30b"
+        self.assertIn("[reasoning:off]", self.loop.run_build_prompt("localhost"))
+        self.ctx.reasoning_effort = "low"  # what the payload sends if forced
+        self.assertIn("[reasoning:low]", self.loop.run_build_prompt("localhost"))
+        self.ctx.reasoning_effort = None
+        self.ctx.model = "qwq:32b"
+        self.assertIn("[reasoning:on]", self.loop.run_build_prompt("localhost"))
+        self.ctx.model = "gpt-oss-20b"
+        self.ctx.reasoning_effort = None
+        self.ctx.force_no_thinking = True
+        self.assertIn("[reasoning:low]", self.loop.run_build_prompt("localhost"))
+        # Ollama's _apply_no_thinking sends options.think=false, not effort low.
+        self.ctx.backend = "ollama"
+        self.assertIn("[reasoning:off]", self.loop.run_build_prompt("localhost"))
+        self.ctx.force_no_thinking = False
+        self.ctx.model = "qwen4-35b-a3b"
+        self.ctx.backend = "gemini"
+        self.assertIn("[reasoning:model]", self.loop.run_build_prompt("localhost"))
+        self.ctx.model = ""
+        self.assertNotIn("[reasoning:", self.loop.run_build_prompt("localhost"))
+
+    def test_reasoning_command_updates_the_prompt_label(self):
+        ctx = _fresh_ctx(model="qwen4-35b-a3b-ud-q4_k_m",
+                         backend="strata", base_url="http://127.0.0.1:1")
+        loop = _chat_loop(ctx)
+        with patch('sys.stderr', io.StringIO()):
+            loop.run_handle_reasoning('/reasoning medium')
+            loop.run_handle_reasoning('/reasoning high')
+        self.assertIn("[reasoning:high]", loop.run_build_prompt("localhost"))
+        with patch('sys.stderr', io.StringIO()):
+            loop.run_handle_reasoning('/reasoning off')
+        self.assertIn("[reasoning:off]", loop.run_build_prompt("localhost"))
+
 
 # ============================================================================
 # 11. Utility Functions

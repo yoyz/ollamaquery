@@ -75,6 +75,7 @@ spawnshell are disabled when unavailable.
 ### Core
 - Streaming responses with real-time token output
 - Thinking/reasoning display (Detects `<think>` tags, `reasoning_content`, `reasoning` fields)
+- Reasoning state in the prompt: `[reasoning:<off|on|low|medium|high|default|model>]` (the explicit `/reasoning` effort; `default` when no override is set — the model/template decides, same as after `/reasoning on`; `model` when the backend exposes no reasoning flag; family fallbacks such as gpt-oss `low` on openai-compatible backends and qwen3-coder `off`)
 - Multiline input via `"""` blocks (pasted text is literal: a `!` line is not executed)
 - Tab completion (commands, models, file paths)
 - Context bar showing live token usage
@@ -157,7 +158,15 @@ folded. Tab completion on `/resume ` offers every saved slug and id. The newest
 | `path_policy`              | Read-only: the session path map (allowed / needs confirmation / forbidden), or the verdict for one path — no filesystem access, no prompt                         |
 | `view_image`               | Load an image (PNG/JPEG/GIF/WebP) and attach it to the next step so the model can see it                                                                          |
 
-Subcommands: `/agentic on|off|full`, `preset [read|scratch|exec|work|trusted]`, `plan [on|off|run]`, `sandbox [host|container|bwrap|status|net shared|none|reset]`, `policy`, `tools [<list>|+n|-n|none|reset]`, `auto`, `verbose`, `thinking`, `trace`, `log`, `lazytool`, `acl`, `scratch [path|list|clear|keep on|off]`, `files [list|reset]`, `iterations <N>`, `timeout <N>`, `logretention <days>`, `status`.
+Subcommands: `/agentic on|off|full`, `preset [read|scratch|exec|work|trusted]`, `plan [on|off|run]`, `sandbox [host|container|bwrap|status|net shared|none|reset]`, `policy`, `tools [<list>|+n|-n|none|reset]`, `auto`, `verbose`, `thinking [on|off]`, `trace`, `log`, `lazytool`, `acl`, `scratch [path|list|clear|keep on|off]`, `files [list|reset]`, `iterations <N>`, `timeout <N>`, `logretention <days>`, `status`.
+
+`/agentic thinking [on|off]` (the reasoning-display toggle) is a **saved
+general preference**: it is written atomically to
+`~/.ollamaquery.d/settings.json` (0600) and restored at the next session
+start, independently of the backend and model. `/agentic full` is a
+session-only display/approval preset (it turns thinking on for the session
+without changing the saved preference), like the other named toggles, which
+also accept an explicit `on|off`.
 
 The model is steered to use the **dedicated file tools** (`read_file`, `write_file`,
 `edit_file`, `grep`, `glob`, `list_directory`) instead of shell equivalents (`cat`,
@@ -650,6 +659,25 @@ Trust boundaries at a glance; the sections above give the details.
   `OLLAMAQUERY_FETCH_ALLOW_HOSTS=host,*.suffix,CIDR` and
   `OLLAMAQUERY_FETCH_ALLOW_PRIVATE=1`. With an HTTP(S) proxy the proxy
   connects: the URL is still checked, but its own egress rules decide.
+- **Shell `curl`/`wget` (SSRF, D6).** The shell gate grades `curl`/`wget`
+  URL operands with the same resolver, policy and allow-list env vars,
+  recursively through wrappers, `sh -c`, `env`, `find -exec`, `xargs`, `eval`
+  and command substitutions. A non-public target or unsupported scheme, a
+  redirect/link-following client (`curl -L`, `wget` unless
+  `--max-redirect=0`, recursive `wget -r/-m/-p/-H`), a connection-route
+  override (`--resolve`, `--connect-to`, `--unix-socket`, `--proxy`/`-x`,
+  `--socks*`, `--doh-url`, `--dns-servers`, `curl -K`, `wget -e`), or a
+  dynamic target (`$VAR`, host globbing, `wget -i`, `xargs curl`) is a
+  **bypass-immune ask**: `auto_confirm` does not answer it, the prompt is
+  once-only (`y`), and non-TTY denies with a reason-specific hint. The hint
+  for redirects is to drop `-L` / use `wget --max-redirect=0` or fetch a GET
+  with the redirect-safe `fetch_url` tool. Limits: DNS is resolved once at
+  gate time (raw curl is not pinned against rebinding; `fetch_url` is),
+  `bwrap`/container skip the gate by contract (so `work` with shared network
+  is not covered), the guard covers curl/wget only (`run_python`,
+  `python3 -c`, `nc`, `git clone`, `pip --index-url` … still reach whatever
+  the network allows), environment proxies are not modelled by the gate, and
+  D4 upload flags (`-d/-F/-T/-X`) remain open.
 - **Shell gate.** Per-component allow/ask/deny, `rm ~/` / `rm /`,
   home/root `find -delete` and destructive `find -exec` / `xargs rm`
   hard-blocked (bypass-immune, `auto_confirm` included),
@@ -719,10 +747,16 @@ Trust boundaries at a glance; the sections above give the details.
   contents are still not scanned (`glob` now is).
 - **Network.** `fetch_url` and `/curl` accept `http://` and `https://` only —
   `file://`, `ftp://` and `data:` are rejected, so URL fetch cannot read local
-  files. Private/link-local address blocking is **not** implemented; the client
-  can reach whatever the host can.
-- **On disk.** Sessions, readline history, agentic JSONL logs and spill files
-  are created `0600` in `0700` directories. They can contain anything the model
+  files. `fetch_url` and gate-checked shell `curl`/`wget` only reach globally
+  routable addresses; other channels (`run_python`, direct binaries, sandboxed
+  shells) are not address-filtered and can reach whatever the host or network
+  allows.
+- **On disk.** Sessions, readline history, agentic JSONL logs, spill files
+  and the general profile are created `0600` in `0700` directories. The
+  general profile (`~/.ollamaquery.d/settings.json`) stores display
+  preferences such as `/agentic thinking` (`agentic_show_thinking`), shared
+  across backends/models and replaced atomically. Sessions/logs can contain
+  anything the model
   or a `!` command saw, including secrets. Agentic logs are named
   `<session_id>_<ts>.jsonl` (or `no-session_<ts>.jsonl`) and every entry carries
   `session_id`, so a log points at the session it belongs to even after a

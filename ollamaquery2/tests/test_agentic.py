@@ -800,6 +800,16 @@ class TestToolRegistry(unittest.TestCase):
             self.ctx.plan_mode = False
             self.ctx.plan_run = False
 
+    def test_run_command_curl_internal_target_is_denied_by_network_ask(self):
+        """The tool layer reaches the gate; a non-public target is bypass-immune."""
+        self.ctx.auto_confirm = True
+        with patch("sys.stdin.isatty", return_value=False):
+            result = self.reg.execute(
+                "run_command",
+                {"command": "curl -o out.txt http://169.254.169.254/"})
+        self.assertFalse(result["success"])
+        self.assertIn("Network target", result["error"])
+
     def test_fetch_url_surfaces_failure(self):
         """fetch_url must not report success while embedding a failure string."""
         with patch("ollamaquery2.fetch_and_convert_url",

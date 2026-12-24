@@ -612,16 +612,46 @@ interactive prompt replaced by `effect=ask`. `no_prompt` also suppresses
 `PathAcl.log_event`, so opening the screen never fills `/agentic acl log`.
 
 `ask` is the prompt decision (not a denial): with `auto_confirm` on, a shell
-ask becomes allow, while Path-ACL ask rules stay bypass-immune. `unavailable`
-means the active preset removes the tool. Sandbox engines annotate shell rows
-`<engine> sandbox (gate skipped)` and the footer states that file tools run in
-the harness.
+ask becomes allow, while Path-ACL ask rules and the shell network asks (§2.11)
+stay bypass-immune. `unavailable` means the active preset removes the tool.
+Sandbox engines annotate shell rows `<engine> sandbox (gate skipped)` and the
+footer states that file tools run in the harness.
 
 Tests (`TestAgenticPolicy`, 9): path rows equal `_acl_soft_decision`; shell rows
 equal the no-prompt gate; the real non-TTY gate still denies an ask that the
 matrix reports as ask; the screen neither prompts, logs nor calls `input` in
 all four presets; `exec` shows `write_file` unavailable; strict plan shows
 `paths=cwd` and `shell=off`; `policy` is in the tab completion.
+
+### 2.11 Shell `curl`/`wget` SSRF asks (D6)
+
+`fetch_url` has the SSRF guard (public addresses only, redirect hops
+re-checked, DNS pinned). The shell used to bypass it: `run_command curl
+http://169.254.169.254/` was allow because `curl *` is allow-listed.
+`_shell_network_requires_approval()` now runs in `check_shell_approval` before
+CWD leniency and `auto_confirm`, parses curl/wget nodes recursively (direct,
+wrappers, `sh -c`, `env -S`, `find -exec`, `xargs`, `eval`, substitutions),
+and grades URL operands with `_ssrf_url_reason` (same resolver and
+`OLLAMAQUERY_FETCH_ALLOW_HOSTS`/`OLLAMAQUERY_FETCH_ALLOW_PRIVATE` knobs).
+
+| Trigger                                                                                                                                         | Ask reason / remedy                                       |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| non-public IP/range, `file://`, invalid / host-globbed URL                                                                                      | address reason; public URL or allow-list                  |
+| `curl -L`/`--location`, `wget` (default unless `--max-redirect=0`), recursive `wget -r/-m/-p/-H`                                                | follows redirects/links; drop the flag or use `fetch_url` |
+| `--resolve`, `--connect-to`, `--unix-socket`, `--proxy`/`-x`, `--socks*`, `--doh-url`, `--dns-servers`, `--dns-interface`, `curl -K`, `wget -e` | route override; remove the option                         |
+| `$VAR`, host `{a,b}` glob, `wget -i`, `xargs curl`/`wget` (even with a static public URL)                                                       | dynamic target; use a literal URL                         |
+
+The ask is **bypass-immune**: `auto_confirm` does not answer it, the prompt is
+once-only (`y`/N, no session pattern), non-TTY denies with a reason-specific
+hint, and a broader session approval (`curl *`) does not bypass it. The Path
+ACL runs first, so an ACL deny wins. `docker`/`bwrap` still skip the gate by
+contract. Limits: DNS is resolved once at gate time (a rebinding server can
+only fool raw curl, not `fetch_url`), env proxies are invisible, the guard is
+curl/wget-only (`run_python`, `python3 -c`, `nc`, `git clone`, `pip` still
+reach the network), and D4 upload flags remain open. `curl -L` harmless GETs
+on the host are still promoted to `fetch_url` by the tool layer before the
+gate (and are redirect-safe); `!` and non-harmless curls hit this layer.
+Tests: `TestShellNetworkSSRF` (14) plus `TestToolRegistry` tool-layer case.
 
 ---
 

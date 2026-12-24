@@ -2474,6 +2474,205 @@ class TestSSRFGuard(unittest.TestCase):
         self.assertIn("SSRF", text)
         curl.assert_not_called()
 
+    def test_malformed_bracket_url_is_refused_not_raised(self):
+        self.assertIsNotNone(m._ssrf_url_reason("http://127.0.0.[1-9]/"))
+
+
+class TestShellNetworkSSRF(unittest.TestCase):
+    """Lot D6: shell curl/wget targets are graded like fetch_url.
+
+    `run_command curl http://169.254.169.254/` used to be allow: the SSRF guard
+    only covered the builtin and the harmless-GET redirect. Non-public targets,
+    redirect-following clients (curl -L, wget by default) and route overrides
+    are now a bypass-immune ask (`auto_confirm` does not answer it).
+    """
+
+    class Ctx:
+        def __init__(self, auto=False):
+            self.auto_confirm = auto
+            self.path_acl = m.PathAcl()
+
+    def _gate(self, command, auto=False):
+        with patch("sys.stdin.isatty", return_value=False):
+            return m.check_shell_approval(command, ctx=self.Ctx(auto))
+
+    def test_non_public_targets_ask_even_with_auto_confirm(self):
+        commands = [
+            "curl http://169.254.169.254/latest/meta-data/",
+            "curl -s http://127.0.0.1:8080/",
+            "curl -X POST http://10.0.0.1/",
+            "curl -o out.txt http://192.168.1.1/x",
+            "curl http://[::1]/",
+            "curl http://[::ffff:169.254.169.254]/",
+            "curl file:///etc/passwd",
+            "curl http://127.0.0.[1-9]/",
+            "wget http://169.254.169.254/",
+            "wget -qO- http://localhost:11434/",
+            "sudo curl http://127.0.0.1/",
+        ]
+        for command in commands:
+            for auto in (False, True):
+                with self.subTest(command=command, auto=auto):
+                    res = self._gate(command, auto=auto)
+                    self.assertEqual(res["effect"], "ask", command)
+                    self.assertFalse(res["approved"], command)
+                    self.assertIn("Network target", res.get("message") or "")
+
+    def test_public_non_redirecting_curl_stays_allowed(self):
+        for command in (
+            "curl http://8.8.8.8/",
+            "curl -s https://8.8.8.8/",
+            "curl -o out.txt http://8.8.8.8/file",
+            "curl -A UA --max-time 5 http://8.8.8.8/",
+            "curl -d a=1 http://8.8.8.8/",
+            "wget --max-redirect=0 http://8.8.8.8/",
+            "wget --max-redirect 0 -q http://8.8.8.8/",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self._gate(command)["effect"], "allow")
+
+    def test_redirect_following_asks(self):
+        for command in (
+            "curl -L http://8.8.8.8/",
+            "curl -sSL http://8.8.8.8/",
+            "curl --location http://8.8.8.8/",
+            "curl --location-trusted http://8.8.8.8/",
+            "wget http://8.8.8.8/",
+            "wget -q http://8.8.8.8/",
+            "wget --max-redirect=5 http://8.8.8.8/",
+        ):
+            for auto in (False, True):
+                with self.subTest(command=command, auto=auto):
+                    res = self._gate(command, auto=auto)
+                    self.assertEqual(res["effect"], "ask", command)
+                    self.assertIn("redirect", res.get("message") or "")
+
+    def test_route_overrides_and_configs_ask(self):
+        for command in (
+            "curl --resolve example.com:80:127.0.0.1 http://example.com/",
+            "curl --connect-to example.com:80:127.0.0.1:80 http://example.com/",
+            "curl --unix-socket /run/podman.sock http://example.com/",
+            "curl -x http://127.0.0.1:3128 http://8.8.8.8/",
+            "curl -K config.txt http://8.8.8.8/",
+            "curl --doh-url https://attacker.example/dns http://example.com/",
+            "curl --dns-servers attacker.example:53 http://example.com/",
+            "curl --dns-interface eth0 http://example.com/",
+            "curl --dns-ipv4-addr 127.0.0.1 http://example.com/",
+            "wget -e robots=off http://8.8.8.8/",
+            "wget -i urls.txt",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self._gate(command)["effect"], "ask")
+
+    def test_dynamic_and_glob_targets_ask(self):
+        for command in (
+            "curl $URL",
+            'curl "http://{127,8.8.8.8}/"',
+            "echo http://169.254.169.254/ | xargs curl",
+            # xargs appends the piped URL even when curl has a static public one.
+            "echo http://169.254.169.254/ | xargs curl -s http://8.8.8.8/",
+            "printf 'http://169.254.169.254/\\n' | xargs -I{} curl -s http://8.8.8.8/",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self._gate(command)["effect"], "ask")
+                self.assertEqual(self._gate(command, auto=True)["effect"], "ask")
+
+    def test_public_query_braces_and_nested_help_are_not_asks(self):
+        self.assertEqual(
+            self._gate("curl 'http://8.8.8.8/q?x={id}'")["effect"], "allow")
+        # `sh` itself is an ask, but auto_confirm may answer it: the nested
+        # `curl --version` has no target and must not be a bypass-immune ask.
+        res = self._gate("sh -c 'curl --version'", auto=True)
+        self.assertEqual(res["effect"], "allow")
+
+    def test_recursive_wget_asks_even_without_redirects(self):
+        for command in (
+            "wget -r http://8.8.8.8/",
+            "wget --mirror --max-redirect=0 http://8.8.8.8/",
+        ):
+            with self.subTest(command=command):
+                res = self._gate(command, auto=True)
+                self.assertEqual(res["effect"], "ask")
+                self.assertIn("links", res.get("message") or "")
+
+    def test_nested_curl_is_graded_too(self):
+        for command in (
+            "sh -c 'curl http://169.254.169.254/'",
+            "env curl http://169.254.169.254/",
+            "find . -maxdepth 1 -exec curl http://169.254.169.254/ \\;",
+            "echo \"$(curl http://127.0.0.1/)\"",
+            "eval 'curl http://169.254.169.254/'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self._gate(command)["effect"], "ask")
+                self.assertEqual(self._gate(command, auto=True)["effect"], "ask")
+
+    def test_allow_list_and_guard_off_apply_to_the_gate(self):
+        cmd = "curl http://10.20.1.2/"
+        with patch.dict(os.environ, {m.FETCH_ALLOW_HOSTS_ENV: "10.20.0.0/16"}):
+            self.assertEqual(self._gate(cmd)["effect"], "allow")
+            # A redirect-following client still asks: a trusted host may
+            # redirect anywhere; the hint names a remedy that works.
+            res = self._gate("curl -L http://10.20.1.2/")
+            self.assertEqual(res["effect"], "ask")
+            self.assertIn("fetch_url", res.get("message") or "")
+        with patch.dict(os.environ, {m.FETCH_ALLOW_PRIVATE_ENV: "1"}):
+            self.assertEqual(self._gate("curl -L http://127.0.0.1/")["effect"],
+                             "allow")
+
+    def test_bwrap_and_container_skip_the_gate_by_contract(self):
+        for mode in ("bwrap", "container"):
+            with self.subTest(mode=mode):
+                res = m.check_shell_approval(
+                    "curl http://169.254.169.254/", ctx=self.Ctx(True),
+                    executor_mode=mode)
+                self.assertTrue(res["approved"])
+                self.assertEqual(res["effect"], "allow")
+
+    def test_broader_session_approval_does_not_answer_the_network_ask(self):
+        approved = [{"permission": "bash", "pattern": "curl *",
+                     "action": "allow"}]
+        with patch.object(m, "_SHELL_SESSION_APPROVED", approved), \
+             patch("sys.stdin.isatty", return_value=False):
+            res = m.check_shell_approval(
+                "curl http://169.254.169.254/", ctx=self.Ctx(True))
+        self.assertFalse(res["approved"])
+        self.assertEqual(res["effect"], "ask")
+        self.assertIn("Network target", res.get("message") or "")
+
+    def test_prompt_is_once_only_and_bypasses_auto_confirm(self):
+        ctx = self.Ctx(auto=True)
+        with patch("sys.stdin.isatty", return_value=True), \
+             patch("builtins.input", return_value="y") as asked, \
+             patch.object(m, "_SHELL_SESSION_APPROVED", []):
+            res = m.check_shell_approval(
+                "curl http://169.254.169.254/", ctx=ctx)
+        self.assertTrue(res["approved"])
+        self.assertTrue(asked.called)
+        self.assertEqual(m._SHELL_SESSION_APPROVED, [])
+        with patch("sys.stdin.isatty", return_value=True), \
+             patch("builtins.input", return_value="s") as asked, \
+             patch.object(m, "_SHELL_SESSION_APPROVED", []):
+            res = m.check_shell_approval(
+                "curl http://169.254.169.254/", ctx=ctx)
+        self.assertFalse(res["approved"])
+        self.assertEqual(m._SHELL_SESSION_APPROVED, [])
+
+    def test_eval_payload_reaches_the_other_gates(self):
+        """Extending embedded-command extraction to eval also closes rm ~."""
+        res = self._gate("eval 'rm -rf ~'", auto=True)
+        self.assertEqual(res["effect"], "deny")
+
+    def test_dry_run_reports_ask_without_prompting(self):
+        with patch("sys.stdin.isatty", return_value=True), \
+             patch("builtins.input") as asked:
+            res = m.check_shell_approval(
+                "curl http://169.254.169.254/", ctx=self.Ctx(True),
+                no_prompt=True)
+        self.assertEqual(res["effect"], "ask")
+        self.assertFalse(res["approved"])
+        asked.assert_not_called()
+
 
 class TestShellExecOptions(unittest.TestCase):
     """Allow-listed tools must not hide code execution in an option.
@@ -2535,8 +2734,8 @@ class TestShellExecOptions(unittest.TestCase):
             "tar cf a.tar f",
             "zip -q a.zip f",
             "gcc -o a.out a.c",
-            "curl -s http://x/",
-            "wget -q http://x/",
+            "curl -s http://8.8.8.8/",
+            "wget --max-redirect=0 -q http://8.8.8.8/",
             "echo hi",
         ]
         for command in commands:

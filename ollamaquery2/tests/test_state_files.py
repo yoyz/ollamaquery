@@ -6,6 +6,7 @@ the process umask: session directory/index/record, readline history, the
 agentic JSONL log, and the spill writers. Offline: no backend, no network.
 """
 
+import io
 import os
 import sys
 import tempfile
@@ -104,6 +105,127 @@ class TestSessionFiles(unittest.TestCase):
             self.assertEqual(_mode(index), 0o600)
             self.assertEqual(_mode(record), 0o600)
             self.assertEqual(_mode(session_dir), 0o700)
+
+
+class TestUserSettings(unittest.TestCase):
+    """General-profile preferences (settings.json): private, merge, defensive."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.td.name, "ollamaquery.d", "settings.json")
+        self.patcher = patch.object(m, "USER_SETTINGS_FILE", self.path)
+        self.patcher.start()
+
+    def tearDown(self):
+        self.patcher.stop()
+        self.td.cleanup()
+
+    def test_round_trip_private_and_merge(self):
+        self.assertEqual(m.load_user_settings(), {})
+        self.assertTrue(m.set_user_setting(
+            m.USER_SETTINGS_KEY_AGENTIC_SHOW_THINKING, True))
+        self.assertEqual(_mode(self.path), 0o600)
+        self.assertEqual(_mode(os.path.dirname(self.path)), 0o700)
+        self.assertIs(
+            m.load_user_settings()[m.USER_SETTINGS_KEY_AGENTIC_SHOW_THINKING],
+            True)
+        # Writing one key preserves the others.
+        self.assertTrue(m.set_user_setting("other_pref", 5))
+        self.assertEqual(m.load_user_settings(),
+                         {"other_pref": 5,
+                          m.USER_SETTINGS_KEY_AGENTIC_SHOW_THINKING: True})
+
+    def test_malformed_file_is_ignored(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        with open(self.path, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        self.assertEqual(m.load_user_settings(), {})
+        with open(self.path, "w", encoding="utf-8") as fh:
+            fh.write("[1, 2]")
+        self.assertEqual(m.load_user_settings(), {})
+
+    def test_persisted_preferences_applies_bool_only(self):
+        ctx = types.SimpleNamespace(agentic_show_thinking=False)
+        m.save_user_settings({m.USER_SETTINGS_KEY_AGENTIC_SHOW_THINKING: True})
+        m._load_persisted_preferences(ctx)
+        self.assertTrue(ctx.agentic_show_thinking)
+        m.save_user_settings({m.USER_SETTINGS_KEY_AGENTIC_SHOW_THINKING: "yes"})
+        ctx.agentic_show_thinking = False
+        m._load_persisted_preferences(ctx)
+        self.assertFalse(ctx.agentic_show_thinking)
+
+    def test_agentic_thinking_toggle_persists_across_models(self):
+        m.CommandContext._instance = None
+        m.CommandContext._initialized = False
+        ctx = m.CommandContext()
+        ctx.model = "qwen4-35b-a3b-ud-q4_k_m"
+        ctx.backend = "strata"
+        loop = m.ChatLoop(ctx)
+        with patch("sys.stderr", io.StringIO()):
+            loop.run_handle_agentic("/agentic thinking")
+        self.assertTrue(ctx.agentic_show_thinking)
+        self.assertIs(
+            m.load_user_settings()[m.USER_SETTINGS_KEY_AGENTIC_SHOW_THINKING],
+            True)
+        # A fresh context for another model/backend picks up the saved choice.
+        other = types.SimpleNamespace(agentic_show_thinking=False)
+        m._load_persisted_preferences(other)
+        self.assertTrue(other.agentic_show_thinking)
+        with patch("sys.stderr", io.StringIO()):
+            loop.run_handle_agentic("/agentic thinking")
+        self.assertFalse(ctx.agentic_show_thinking)
+        self.assertIs(
+            m.load_user_settings()[m.USER_SETTINGS_KEY_AGENTIC_SHOW_THINKING],
+            False)
+
+    def test_agentic_thinking_explicit_on_off_and_full_does_not_persist(self):
+        m.CommandContext._instance = None
+        m.CommandContext._initialized = False
+        ctx = m.CommandContext()
+        loop = m.ChatLoop(ctx)
+        with patch("sys.stderr", io.StringIO()):
+            loop.run_handle_agentic("/agentic thinking off")
+            self.assertFalse(ctx.agentic_show_thinking)
+            self.assertIs(
+                m.load_user_settings()[
+                    m.USER_SETTINGS_KEY_AGENTIC_SHOW_THINKING], False)
+            loop.run_handle_agentic("/agentic thinking on")
+            self.assertTrue(ctx.agentic_show_thinking)
+            self.assertIs(
+                m.load_user_settings()[
+                    m.USER_SETTINGS_KEY_AGENTIC_SHOW_THINKING], True)
+            loop.run_handle_agentic("/agentic thinking")
+            self.assertFalse(ctx.agentic_show_thinking)
+            # `/agentic full` turns the display on for this session only.
+            loop.run_handle_agentic("/agentic full")
+            self.assertTrue(ctx.agentic_show_thinking)
+            self.assertIs(
+                m.load_user_settings()[
+                    m.USER_SETTINGS_KEY_AGENTIC_SHOW_THINKING], False)
+
+    def test_save_is_atomic_and_replaces_a_symlink_without_touching_target(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        victim = os.path.join(self.td.name, "victim.txt")
+        with open(victim, "w", encoding="utf-8") as fh:
+            fh.write("untouched")
+        os.symlink(victim, self.path)
+        self.assertTrue(m.save_user_settings({"k": 1}))
+        self.assertFalse(os.path.islink(self.path))
+        self.assertEqual(_mode(self.path), 0o600)
+        with open(victim, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "untouched")
+
+    def test_save_failure_warns_without_breaking_the_toggle(self):
+        m.CommandContext._instance = None
+        m.CommandContext._initialized = False
+        ctx = m.CommandContext()
+        loop = m.ChatLoop(ctx)
+        sink = io.StringIO()
+        with patch.object(m, "save_user_settings", return_value=False), \
+             patch("sys.stderr", sink):
+            loop.run_handle_agentic("/agentic thinking")
+        self.assertTrue(ctx.agentic_show_thinking)
+        self.assertIn("could not save", sink.getvalue())
 
 
 class TestOtherStateFiles(unittest.TestCase):

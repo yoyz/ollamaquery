@@ -4048,6 +4048,110 @@ def _atomic_write_text(path: str, text: str) -> None:
 
 
 # ============================================================================
+# ============= USER SETTINGS (general profile) ==============================
+# ============================================================================
+# One ASCII-named JSON object for user-level display preferences that must
+# survive restarts independently of the backend/model: today the agentic
+# "show thinking" toggle (`/agentic thinking`). Session state and per-model
+# knobs stay on CommandContext / sessions; this file is only the general
+# profile. Best-effort I/O: a bad file never blocks startup.
+
+USER_SETTINGS_FILE = os.path.expanduser("~/.ollamaquery.d/settings.json")
+USER_SETTINGS_KEY_AGENTIC_SHOW_THINKING = "agentic_show_thinking"
+
+
+def load_user_settings() -> dict:
+    """Load the persisted general-profile preferences ({} when absent/bad).
+
+    Returns:
+        The JSON object as a dict; non-dict/malformed files yield an empty
+        dict so a corrupted preference file cannot prevent the CLI from
+        starting.
+    """
+    try:
+        with open(USER_SETTINGS_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_user_settings(settings: dict) -> bool:
+    """Atomically write the general-profile preferences as a private file.
+
+    Uses a 0600 temp file in the same directory + os.replace, so a crash
+    never truncates the existing preferences and a symlink at the destination
+    is replaced rather than followed.
+
+    Args:
+        settings: Complete dict to persist.
+
+    Returns:
+        True on success, False on an I/O or serialization failure (the caller
+        may warn; the CLI must keep running).
+    """
+    directory = os.path.dirname(USER_SETTINGS_FILE) or "."
+    fd = None
+    tmp_path = None
+    try:
+        text = json.dumps(settings, indent=2, sort_keys=True) + "\n"
+        _ensure_private_dir(directory)
+        fd, tmp_path = tempfile.mkstemp(prefix=".aq-settings-", suffix=".tmp",
+                                        dir=directory)
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, _PRIVATE_FILE_MODE)
+            except OSError:
+                pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
+            fh.write(text)
+        os.replace(tmp_path, USER_SETTINGS_FILE)
+        tmp_path = None
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def set_user_setting(key: str, value: object) -> bool:
+    """Merge one preference into the settings file, preserving other keys.
+
+    Args:
+        key: Preference key.
+        value: JSON-serializable value.
+
+    Returns:
+        True when the file was written.
+    """
+    settings = load_user_settings()
+    settings[key] = value
+    return save_user_settings(settings)
+
+
+def _load_persisted_preferences(ctx: 'CommandContext') -> None:
+    """Apply the saved general-profile display preferences to a context.
+
+    Called once at interactive startup; values are validated so a hand-edited
+    settings file cannot inject a non-boolean into a toggle.
+    """
+    settings = load_user_settings()
+    value = settings.get(USER_SETTINGS_KEY_AGENTIC_SHOW_THINKING)
+    if isinstance(value, bool):
+        ctx.agentic_show_thinking = value
+
+
+# ============================================================================
 # ============= SESSION PERSISTENCE  ==========================================
 # ============================================================================
 
@@ -4908,6 +5012,59 @@ def preserve_thinking_default(model_name: str) -> Optional[bool]:
     if "qwen3.6" in lower or "qwen3.7" in lower:
         return False
     return None
+
+
+_LOCAL_REASONING_BACKENDS = ("ollama", "llamacpp", "strata", "lmstudio")
+
+
+def reasoning_prompt_label(model: str, backend: str,
+                           force_no_thinking: bool = False,
+                           reasoning_effort: Optional[str] = None) -> str:
+    """Short reasoning-state label shown in the input prompt.
+
+    Vocabulary follows `/reasoning` (`off`, `on`, `low`, `medium`, `high`) and
+    adds two honest fallbacks:
+      - `default` when no explicit override is set (the model/template default
+        decides, which is family-specific);
+      - `model` when the backend exposes no reasoning flag (cloud gateways,
+        which may still reason on their own);
+      - `off` for a non-thinking family (qwen3-coder).
+    Where a family has no real off-switch, the label reports what is sent:
+    gpt-oss downgrades `/thinkingoff` to `low`, qwq stays `on`.
+
+    Args:
+        model: Active model name (matched against the capability registry).
+        backend: Active backend name.
+        force_no_thinking: True when `/thinkingoff` / `/reasoning off` asked
+            for no reasoning phase.
+        reasoning_effort: Explicit effort token, or None.
+
+    Returns:
+        A short token (never empty when `model` is set); "" without a model.
+    """
+    if not model:
+        return ""
+    backend_lower = (backend or "").lower()
+    if backend_lower not in _LOCAL_REASONING_BACKENDS:
+        return "model"
+    support = ModelQuery.reasoning_support(model, backend)
+    options = list(support["options"]) if support["supported"] else []
+    if reasoning_effort:
+        return str(reasoning_effort)
+    if not options:
+        return "off"
+    if force_no_thinking:
+        if "off" in options:
+            return "off"
+        if "low" in options:
+            # gpt-oss has no off-switch: the OpenAI-compatible backends
+            # downgrade to reasoning_effort=low; Ollama's _apply_no_thinking
+            # sends options.think=false instead.
+            return "off" if backend_lower == "ollama" else "low"
+        return "on"
+    if options == ["on"]:
+        return "on"
+    return "default"
 
 
 def get_inference_params(model_name: str) -> dict:
@@ -7175,6 +7332,316 @@ def _shell_exec_option_requires_approval(nodes: list, depth: int = 0) -> str:
     return ""
 
 
+# --- SSRF asks for shell curl/wget (Lot D6) ---------------------------------
+# `run_command curl http://169.254.169.254/` was allowed: the fetch_url SSRF
+# guard only covered the builtin and the auto-served harmless GET. A model can
+# reach metadata / loopback / private services through the shell itself, or
+# follow a public redirect into them. The gate grades curl/wget URL operands
+# with the same `_ssrf_url_reason` policy (including the allow-list env vars);
+# a non-public target, a redirect-following client or a connection-route
+# override is an ask that `auto_confirm` does not answer (bypass-immune, like
+# the Path ACL ask rules).
+#
+# Static limits, documented rather than hidden: DNS is resolved once at gate
+# time (a rebinding server can still change its answer for curl; fetch_url
+# pins the vetted address), and a target read from stdin/a file is refused as
+# unverifiable instead of guessed.
+_CURL_ROUTE_OPTIONS = frozenset({
+    "--proxy", "--proxy1.0", "--preproxy", "--resolve", "--connect-to",
+    "--unix-socket", "--abstract-unix-socket", "--socks4", "--socks4a",
+    "--socks5", "--socks5-hostname", "--doh-url", "--dns-servers",
+    "--dns-interface", "--dns-ipv4-addr", "--dns-ipv6-addr",
+})
+_CURL_REDIRECT_OPTIONS = frozenset({"--location", "--location-trusted"})
+_CURL_CONFIG_OPTIONS = frozenset({"--config"})
+# Long curl options that consume a separate value (so the value is not read
+# as a URL operand). Unknown options are not skipped: a false "URL" is only a
+# conservative ask, while a missed target would be a hole.
+_CURL_VALUE_OPTIONS = frozenset({
+    "--user-agent", "--header", "--cookie", "--cookie-jar", "--continue-at",
+    "--data", "--data-ascii", "--data-binary", "--data-raw",
+    "--data-urlencode", "--json", "--dump-header", "--referer", "--cert",
+    "--form", "--form-string", "--output", "--ftp-port", "--quote", "--range",
+    "--telnet-option", "--upload-file", "--user", "--proxy-user",
+    "--write-out", "--request", "--speed-time", "--speed-limit",
+    "--time-cond", "--max-time", "--connect-timeout", "--proxy-cacert",
+    "--proxy-capath", "--proxy-cert", "--proxy-key", "--proxy-pass",
+    "--cacert", "--capath", "--key", "--pass", "--interface",
+    "--retry", "--retry-delay", "--retry-max-time", "--limit-rate",
+    "--max-filesize", "--proto", "--proto-redir", "--request-target",
+    "--oauth2-bearer", "--aws-sigv4", "--output-dir", "--etag-save",
+    "--etag-compare", "--trace", "--trace-ascii", "--stderr", "--libcurl",
+    "--mail-from", "--mail-rcpt", "--mail-auth", "--ciphers", "--tls-max",
+    "--pinnedpubkey", "--expect100-timeout", "--happy-eyeballs-timeout-ms",
+    "--keepalive-time", "--max-redirs", "--max-connects", "--parallel-max",
+    "--rate", "--variable", "--url-query", "--netrc-file", "--proxy-header",
+})
+# Curl short options taking a value: A b c C d D e E F H K m o P Q r t T u U
+# w x X y Y z. (`-L`, `-O`, `-s`, `-S`, `-g`, `-k`, `-I`, `-i`, ... take none.)
+_CURL_SHORT_VALUE_OPTIONS = frozenset("AbcCdDeEFHKmoPQrTtUuWwxXyYz")
+
+_WGET_ROUTE_OPTIONS = frozenset({"--execute"})
+_WGET_UNVERIFIABLE_OPTIONS = frozenset({"--input-file"})
+_WGET_RECURSIVE_OPTIONS = frozenset({
+    "--recursive", "--mirror", "--page-requisites", "--span-hosts",
+    "--follow-ftp",
+})
+_WGET_VALUE_OPTIONS = frozenset({
+    "--append-output", "--accept", "--base", "--domains", "--include-directories",
+    "--level", "--output-file", "--output-document", "--directory-prefix",
+    "--quota", "--reject", "--tries", "--timeout", "--user-agent", "--wait",
+    "--waitretry", "--exclude-domains", "--exclude-directories", "--header",
+    "--user", "--password", "--http-user", "--http-password", "--load-cookies",
+    "--save-cookies", "--ca-certificate", "--ca-directory", "--certificate",
+    "--private-key", "--crl-file", "--pinnedpubkey", "--ciphers",
+    "--secure-protocol", "--post-data", "--post-file", "--body-data",
+    "--body-file", "--method", "--referer", "--bind-address", "--dns-timeout",
+    "--connect-timeout", "--read-timeout", "--limit-rate", "--progress",
+    "--report-speed", "--restrict-file-names", "--local-encoding",
+    "--remote-encoding", "--proxy-user", "--proxy-password", "--cut-dirs",
+    "--default-page",
+})
+# Wget short options taking a value: a A B D e i I l o O P Q R t T U w X.
+_WGET_SHORT_VALUE_OPTIONS = frozenset("aABDeiIlOoPQRtTUwX")
+_URL_SCHEME_RE = re.compile(
+    r"^(?:file|ftp|ftps|gopher|dict|ldap|ldaps|smb|telnet|tftp|imap|pop3|"
+    r"smtp|rtsp|scp|sftp|data|mailto):", re.IGNORECASE)
+
+
+def _shell_url_network_reason(token: str) -> str:
+    """Why one curl/wget URL operand is not statically public, or ""."""
+    raw = token.strip("'\"")
+    if not raw or raw == "-":
+        return ""
+    if any(ch in raw for ch in "$`"):
+        return (f"the target {raw!r} uses shell expansion and cannot be "
+                "verified as public")
+    authority = raw.split("://", 1)[1] if "://" in raw else raw
+    authority = re.split(r"[/?#]", authority, 1)[0]
+    if "{" in authority or "}" in authority:
+        return (f"the target {raw!r} uses host URL globbing and cannot be "
+                "verified as public")
+    if "://" in raw:
+        url = raw
+    elif _URL_SCHEME_RE.match(raw):
+        url = raw
+    else:
+        url = "http://" + raw
+    try:
+        reason = _ssrf_url_reason(url)
+    except (ValueError, UnicodeError):
+        return f"the target {raw!r} is not a parseable URL"
+    if reason:
+        return f"{raw!r} — {reason}"
+    return ""
+
+
+def _shell_network_command_reason(head: str, args: list) -> tuple:
+    """Grade one curl/wget command node.
+
+    Args:
+        head: Effective command basename (curl / wget / wget2).
+        args: Tokens after the command word.
+
+    Returns:
+        A non-empty reason when the node needs the bypass-immune network ask,
+        or "" when the command is statically public and non-following.
+    """
+    toks = [a.strip("'\"") for a in args]
+    urls: list = []
+    unverifiable = ""
+    follows = head in ("wget", "wget2")
+    recursive = False
+    no_redirect = False
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if tok == "--":
+            urls.extend(t for t in toks[i + 1:] if t and t != "-")
+            break
+        if tok.startswith("--") and len(tok) > 2:
+            name, eq, value = tok.partition("=")
+            if head == "curl":
+                if name in _CURL_REDIRECT_OPTIONS:
+                    follows = True
+                elif name in _CURL_ROUTE_OPTIONS:
+                    unverifiable = (unverifiable or
+                                    f"{name} overrides the connection target")
+                    if not eq:
+                        i += 1
+                elif name in _CURL_CONFIG_OPTIONS:
+                    unverifiable = (unverifiable or
+                                    "curl --config can set any target/option")
+                    if not eq:
+                        i += 1
+                elif name == "--url":
+                    if eq:
+                        urls.append(value)
+                    elif i + 1 < len(toks):
+                        i += 1
+                        urls.append(toks[i])
+                elif name in _CURL_VALUE_OPTIONS and not eq:
+                    i += 1
+            else:
+                if name in _WGET_ROUTE_OPTIONS:
+                    unverifiable = (unverifiable or
+                                    "wget --execute can set network options")
+                    if not eq:
+                        i += 1
+                elif name in _WGET_UNVERIFIABLE_OPTIONS:
+                    unverifiable = (
+                        unverifiable or
+                        "wget --input-file reads targets from a file that "
+                        "cannot be verified as public")
+                    if not eq:
+                        i += 1
+                elif name in _WGET_RECURSIVE_OPTIONS:
+                    recursive = True
+                elif name == "--max-redirect":
+                    if eq:
+                        value = value.strip("'\"")
+                    elif i + 1 < len(toks):
+                        i += 1
+                        value = toks[i]
+                    else:
+                        value = ""
+                    no_redirect = (value == "0")
+                elif name in _WGET_VALUE_OPTIONS and not eq:
+                    i += 1
+        elif tok.startswith("-") and len(tok) > 1:
+            cluster = tok[1:]
+            pos = 0
+            while pos < len(cluster):
+                ch = cluster[pos]
+                if head == "curl":
+                    if ch == "L":
+                        follows = True
+                        pos += 1
+                        continue
+                    if ch in ("x", "K"):
+                        if ch == "x":
+                            unverifiable = (
+                                unverifiable or
+                                "-x/--proxy overrides the connection target")
+                        else:
+                            unverifiable = (
+                                unverifiable or
+                                "curl -K/--config can set any target/option")
+                        if pos + 1 >= len(cluster):
+                            i += 1
+                        break
+                else:
+                    if ch in ("e", "i"):
+                        if ch == "e":
+                            unverifiable = (
+                                unverifiable or
+                                "wget -e can set network options")
+                        else:
+                            unverifiable = (
+                                unverifiable or
+                                "wget -i reads targets from a file that cannot "
+                                "be verified as public")
+                        if pos + 1 >= len(cluster):
+                            i += 1
+                        break
+                    if ch in "rmp" or ch == "H":
+                        recursive = True
+                value_chars = (_CURL_SHORT_VALUE_OPTIONS if head == "curl"
+                               else _WGET_SHORT_VALUE_OPTIONS)
+                if ch in value_chars:
+                    if pos + 1 >= len(cluster):
+                        i += 1
+                    break
+                pos += 1
+        elif tok and tok != "-":
+            urls.append(tok)
+        i += 1
+    if head != "curl":
+        follows = not no_redirect
+    reason = unverifiable
+    if not reason:
+        for raw in urls:
+            reason = _shell_url_network_reason(raw)
+            if reason:
+                break
+    if not reason and urls and (follows or recursive):
+        if follows and recursive:
+            what = "HTTP redirects and page links"
+        elif follows:
+            what = "HTTP redirects"
+        else:
+            what = "page links (recursive wget)"
+        reason = (f"{head} follows {what}; a public URL may reach a "
+                  "non-public address")
+    return reason
+
+
+def _shell_network_requires_approval(nodes: list, depth: int = 0) -> str:
+    """Return the first SSRF-ask reason among curl/wget nodes, or ""."""
+    disabled, _names, _nets = _ssrf_policy()
+    if disabled:
+        return ""
+    for node in nodes:
+        toks = node.get("tokens") if isinstance(node, dict) else node.tokens
+        if not toks:
+            continue
+        head, args = _shell_effective_command(toks)
+        if head in ("curl", "wget", "wget2"):
+            reason = _shell_network_command_reason(head, args)
+            if reason:
+                return reason
+        if head == "xargs":
+            # xargs appends stdin words to the command, even when the command
+            # already carries a static URL (`... | xargs curl -s http://public`
+            # still fetches the piped internal URL). Treat every xargs-fed
+            # curl/wget as having an unverifiable target.
+            for command in _shell_xargs_command(args):
+                for payload, _mode in _shell_unwrap_nested_command(command):
+                    for inner_node in _shell_breakdown(payload):
+                        inner_toks = (inner_node.get("tokens")
+                                      if isinstance(inner_node, dict)
+                                      else inner_node.tokens)
+                        inner_head, _inner_args = (_shell_effective_command(inner_toks)
+                                                   if inner_toks else ("", []))
+                        if inner_head in ("curl", "wget", "wget2"):
+                            return (f"xargs appends runtime operands to a "
+                                    f"{inner_head} command; cannot be verified "
+                                    "as public")
+        embedded = _shell_embedded_commands(toks)
+        if not embedded:
+            continue
+        if depth >= _SHELL_NESTED_MAX_DEPTH:
+            for payload, _mode in embedded:
+                if re.search(r"\b(?:curl|wget2?)\b", payload):
+                    return "nested network command is too deep to grade"
+            continue
+        for payload, _mode in embedded:
+            if not payload.strip():
+                continue
+            reason = _shell_network_requires_approval(
+                _shell_breakdown(payload), depth=depth + 1)
+            if reason:
+                return reason
+    return ""
+
+
+def _shell_network_remedy(reason: str) -> str:
+    """Human hint for a network ask, naming a remedy that actually works."""
+    if "follows " in reason:
+        return ("Disable redirect/link following (curl without -L, wget "
+                "--max-redirect=0; avoid recursive wget) or fetch a GET with "
+                "the fetch_url tool (redirect-safe).")
+    if ("overrides the connection target" in reason
+            or "config" in reason or "execute" in reason
+            or "input-file" in reason):
+        return "Remove the option and use a literal public URL."
+    if "cannot be verified as public" in reason:
+        return "Use a literal public URL."
+    return (f"Use a public URL, or allow the host with "
+            f"{FETCH_ALLOW_HOSTS_ENV}=host-or-CIDR "
+            f"(the whole guard can be disabled with {FETCH_ALLOW_PRIVATE_ENV}=1).")
+
+
 def _shell_find_exec_commands(args: list) -> list:
     """Return `(directive, command)` pairs of `find`'s `-exec`-family actions.
 
@@ -7319,6 +7786,12 @@ def _shell_embedded_commands(tokens: list) -> list:
     elif head == "xargs":
         for command in _shell_xargs_command(body):
             commands.extend(_shell_unwrap_nested_command(command))
+    elif head == "eval":
+        # `eval 'curl http://…'` / `eval 'rm -rf ~'` re-parses its arguments as
+        # shell input: expose the joined payload to the recursive gates.
+        payload = " ".join(_shell_unquote(t) for t in body).strip()
+        if payload:
+            commands.append((payload, _SHELL_PAYLOAD_INHERIT_CWD))
     return commands
 
 
@@ -8745,15 +9218,19 @@ def _shell_hard_block(command: str, verdict: dict) -> Optional[Dict]:
     return None
 
 
-def _shell_prompt_approval(command: str, verdict: dict) -> Dict:
+def _shell_prompt_approval(command: str, verdict: dict,
+                           once_only: bool = False) -> Dict:
     """Interactively ask the user to approve a command (once/session/deny).
 
     The `a` answer also approves the broader arity pattern (e.g. `git *`) and,
     like `s`, lasts only for this process — nothing is written to disk.
+    `once_only` is used for the bypass-immune network ask (non-public target /
+    redirect): only `y` (once) is accepted, no session width.
 
     Args:
         command: The raw command string.
         verdict: The opencode breakdown verdict dict.
+        once_only: Offer only once/deny (no session-wide approval).
 
     Returns:
         {"approved", "effect", "message", "verdict"} result dict.
@@ -8763,14 +9240,16 @@ def _shell_prompt_approval(command: str, verdict: dict) -> Dict:
     for d in verdict["details"]:
         if d["action"] == "ask":
             print(colorize(f"  → {d['pattern']} needs approval (rule: {d['rule']})", 'muted'), file=sys.stderr)
+    prompt = ("Allow once? [y/N] (network target): " if once_only else
+              "Allow? [y/N/s/a/d] (y=once, s=session, a=session, broader pattern, d=deny): ")
     try:
-        reply = input(colorize(
-            "Allow? [y/N/s/a/d] (y=once, s=session, a=session, broader pattern, d=deny): ",
-            'warning')).strip().lower()
+        reply = input(colorize(prompt, 'warning')).strip().lower()
     except (EOFError, KeyboardInterrupt):
         return {"approved": False, "effect": "ask", "message": "Denied (no input)", "verdict": verdict}
     if reply in ("y", "yes", "o", "once"):
         return {"approved": True, "effect": "allow", "message": None, "verdict": verdict}
+    if once_only:
+        return {"approved": False, "effect": "ask", "message": "Denied by user", "verdict": verdict}
     if reply in ("s", "session"):
         for pat in verdict["patterns"]:
             _remember_shell_approval(pat)
@@ -8837,6 +9316,27 @@ def check_shell_approval(command: str, ctx: Optional['CommandContext'] = None, e
     # interpreter itself — ask, and no CWD leniency (`python3 x.py` gets none).
     exec_option = ""
     acl_checked = False
+    network_ask = _shell_network_requires_approval(nodes)
+    if network_ask:
+        # SSRF (D6): a non-public URL, a redirect-following client or a route
+        # override is an ask even under auto_confirm. Check the Path ACL first
+        # so a deny/ask there keeps precedence.
+        acl_checked = True
+        res = _shell_acl_scan(command, ctx, tmpdir=tmpdir,
+                              no_prompt=no_prompt)
+        if res is not None:
+            if res.get("effect") == "ask":
+                return {"approved": False, "effect": "ask",
+                        "message": res["reason"], "verdict": verdict}
+            if not res["approved"]:
+                return {"approved": False, "effect": "deny",
+                        "message": res["reason"], "verdict": verdict}
+        verdict = dict(verdict)
+        verdict["effect"] = "ask"
+        verdict["details"] = list(verdict["details"]) + [{
+            "pattern": command.strip(), "action": "ask",
+            "rule": f"non-public/redirect network target: {network_ask}",
+        }]
     if verdict["effect"] == "allow":
         exec_option = _shell_exec_option_requires_approval(nodes)
         if exec_option:
@@ -8881,9 +9381,24 @@ def check_shell_approval(command: str, ctx: Optional['CommandContext'] = None, e
     if verdict["effect"] == "allow":
         return _final_allow()
     # effect == ask → check CWD leniency (and the disposable scratch dir)
-    if not exec_option and _shell_all_operands_inside_cwd(
+    if not exec_option and not network_ask and _shell_all_operands_inside_cwd(
             nodes, extra_roots=[_scratch_root()], tmpdir=tmpdir):
         return _final_allow(cwd_leniency=True)
+    if network_ask:
+        # Bypass-immune: auto_confirm does not answer a non-public/redirect
+        # target. The prompt is once-only (no session-widening `a`/`s`).
+        if no_prompt:
+            return {"approved": False, "effect": "ask",
+                    "message": (f"would prompt for approval: {network_ask}. "
+                                f"{_shell_network_remedy(network_ask)}"),
+                    "verdict": verdict}
+        if not sys.stdin.isatty():
+            return {"approved": False, "effect": "ask",
+                    "message": ("Network target requires approval but no TTY — "
+                                f"denied ({network_ask}). "
+                                f"{_shell_network_remedy(network_ask)}"),
+                    "verdict": verdict}
+        return _shell_prompt_approval(command, verdict, once_only=True)
     # Auto-confirm (yolo) respects home deny but allows ask
     if ctx is not None and getattr(ctx, "auto_confirm", False):
         return _final_allow(auto=True)
@@ -18409,7 +18924,7 @@ class ModelQuery:
         """
         if backend == "ollama":
             transport = "options.think / options.reasoning_effort"
-        elif backend in ("llamacpp", "strata", "lmstudio"):
+        elif backend in _LOCAL_REASONING_BACKENDS:
             transport = "chat_template_kwargs.enable_thinking / reasoning_effort"
         else:
             return {"supported": False, "options": [], "transport": "",
@@ -20061,7 +20576,10 @@ def _ssrf_url_reason(url: str) -> Optional[str]:
     Returns:
         A reason string, or None when the URL passes the URL-level checks.
     """
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return f"invalid URL {url!r}"
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https") or not parsed.netloc:
         return f"unsupported URL {url!r} — only http:// and https:// are allowed"
@@ -20073,7 +20591,11 @@ def _ssrf_url_reason(url: str) -> Optional[str]:
         port = parsed.port or (443 if scheme == "https" else 80)
     except ValueError:
         return "the URL has an invalid port"
-    verdict, data = _ssrf_vet(parsed.hostname or "", port)
+    try:
+        hostname = parsed.hostname or ""
+    except ValueError:
+        return "the URL has an invalid host"
+    verdict, data = _ssrf_vet(hostname, port)
     return data if verdict == "block" else None
 
 
@@ -25065,6 +25587,12 @@ class ChatLoop:
             prompt_prefix += f"{self.ctx.backend}@{host_clean}/(no model selected)"
         if self.ctx.current_images:
             prompt_prefix += "[img]"
+        reasoning = reasoning_prompt_label(
+            self.ctx.model, self.ctx.backend,
+            getattr(self.ctx, "force_no_thinking", False),
+            getattr(self.ctx, "reasoning_effort", None))
+        if reasoning:
+            prompt_prefix += f" [reasoning:{reasoning}]"
         return prompt_prefix
 
     def _prompt_mode_tag(self) -> str:
@@ -25632,7 +26160,7 @@ class ChatLoop:
         if subcmd == "logretention":
             return self._agentic_set_log_retention(parts)
         if subcmd in self._AGENTIC_TOGGLE_MAP:
-            return self._agentic_toggle_named(subcmd)
+            return self._agentic_toggle_named(subcmd, parts)
         if subcmd == "acl":
             return self._handle_agentic_acl(parts)
         if subcmd == "scratch":
@@ -26771,11 +27299,36 @@ class ChatLoop:
               file=sys.stderr)
         return False
 
-    def _agentic_toggle_named(self, subcmd: str) -> bool:
-        """Toggle one of the named boolean agentic settings."""
+    def _persist_show_thinking(self, value: bool) -> None:
+        """Save the general-profile reasoning-display preference (best effort)."""
+        if not set_user_setting(USER_SETTINGS_KEY_AGENTIC_SHOW_THINKING, value):
+            print(colorize(
+                "[Settings] could not save the thinking display preference "
+                f"to {USER_SETTINGS_FILE}", 'warning'), file=sys.stderr)
+
+    def _agentic_toggle_named(self, subcmd: str,
+                              parts: Optional[list] = None) -> bool:
+        """Toggle (or set on/off) one of the named boolean agentic settings.
+
+        `/agentic thinking [on|off]` (the reasoning-display toggle) is a
+        general user preference: it is saved in ~/.ollamaquery.d/settings.json
+        so the next session starts with the same display choice, whatever the
+        model or backend. The other toggles stay session-only.
+        """
         attr, label = self._AGENTIC_TOGGLE_MAP[subcmd]
-        new_val = not getattr(self.ctx, attr)
+        args = (parts[2:] if parts else [])
+        if args:
+            value = args[0].strip().lower()
+            if value not in ("on", "off") or len(args) > 1:
+                print(colorize(f"[Usage: /agentic {subcmd} [on|off]]",
+                               'warning'), file=sys.stderr)
+                return False
+            new_val = (value == "on")
+        else:
+            new_val = not getattr(self.ctx, attr)
         setattr(self.ctx, attr, new_val)
+        if attr == "agentic_show_thinking":
+            self._persist_show_thinking(new_val)
         state = "ON" if new_val else "OFF"
         print(colorize(f"[{label}: {state}]", 'info'), file=sys.stderr)
         return False
@@ -29101,6 +29654,7 @@ def _run_chat(backend: str, base_url: str, target_model: str, args: argparse.Nam
     ctx.system_prompt = args.prompt
     ctx.shell_timeout = args.shell_timeout
     ctx.api_key = _cloud_api_key(backend, args.api_key)
+    _load_persisted_preferences(ctx)
     if getattr(args, 'context_size', None):
         ctx.context_size_override = int(args.context_size)
         ctx.context_window_size = int(args.context_size)
