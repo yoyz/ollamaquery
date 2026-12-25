@@ -3584,6 +3584,60 @@ class TestAgenticFinalStreamSystemPrompt(unittest.TestCase):
         self.assertEqual(payload[0]['role'], 'system')
         self.assertIn("## Available tools", payload[0]['content'])
 
+    def test_streaming_reentry_keeps_the_step_system_prompt(self):
+        """Reentry after a final-stream tool call must not drop Path access.
+
+        Rebuilding the system prompt without the ACL block changed the prompt
+        tail; Strata's NemoChonk prefix cache found no matching checkpoint and
+        reset to token 0, re-prefilling the whole 229K-token conversation.
+        """
+        step_system, _tools, send_tools_api = self.loop._agentic_prompt_and_tools()
+        self.assertIn("## Path access", step_system)
+        messages = [{'role': 'system', 'content': step_system},
+                    {'role': 'user', 'content': 'ask'}]
+        self.loop.messages = list(messages)
+
+        def fake_stream(*args, **kwargs):
+            out = kwargs.get('tool_calls_out')
+            if out is not None:
+                out.append({"id": "c1", "type": "function", "function": {
+                    "name": "read_file",
+                    "arguments": '{"file_path": "x.txt"}'}})
+            return ""
+
+        with patch.object(self.loop.query_handler, 'query_stream', side_effect=fake_stream):
+            with patch.object(
+                    self.loop.query_handler, 'query_sync_stream',
+                    return_value={"choices": [{"message": {
+                        "role": "assistant", "content": ""}}]}) as mock_reentry:
+                with patch.object(self.loop.tool_registry, 'execute',
+                                  return_value={"success": True, "output": "ok",
+                                                "error": None}):
+                    self.loop._finalize_agentic_query(
+                        messages, final_answer="", final_content="ask",
+                        send_tools_api=send_tools_api, openai_tools=[],
+                        logger=None, iteration=1, response_text="")
+
+        mock_reentry.assert_called_once()
+        reentry_messages = mock_reentry.call_args[0][0]
+        self.assertEqual(reentry_messages[0]['content'], step_system,
+                         "streaming reentry must send the exact step system prompt")
+
+    def test_native_tools_fallback_keeps_the_policy_block(self):
+        """The inline-tools fallback must rebuild the full wire prompt, policy included."""
+        state = q.ReActState('ask', [{'role': 'system', 'content': 'old'}],
+                             None, [], True, 1, self.ctx)
+        response = {"choices": [{"message": {"role": "assistant", "content": "x"}}]}
+        with patch.object(self.loop, '_refresh_context_bar'):
+            with patch.object(q, 'check_tools_error', return_value=True):
+                status = self.loop._agentic_runner().handle_response_flags(
+                    self.loop, state, response, [])
+        self.assertEqual(status, "tools")
+        self.assertFalse(state.send_tools_api)
+        expected = self.loop._agentic_prompt_and_tools()[0]
+        self.assertEqual(state.messages[0]['content'], expected)
+        self.assertIn("## Path access", state.messages[0]['content'])
+
 
 class TestExecutor(unittest.TestCase):
     """Test Executor (host mode only — no container runtime required)."""

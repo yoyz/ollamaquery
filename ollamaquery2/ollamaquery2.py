@@ -22918,11 +22918,13 @@ class AgenticFinalizer:
         while stream_tool_used and reentry_round < 3:
             reentry_round += 1
             self._streaming_reentry_count = getattr(self, '_streaming_reentry_count', 0) + 1
-            tool_format = get_tool_format(host.ctx.model)
-            include_tool_defs = tool_format != "openai"
-            tool_defs_block = host.tool_registry.get_system_prompt_block() if include_tool_defs else ""
-            reentry_messages = [{'role': 'system', 'content': agentic_system_prompt(
-                host.ctx, tool_defs_block, include_tool_defs=include_tool_defs)}]
+            # Same wire prompt as the ReAct steps and the final stream (inline
+            # tool defs + the Path access block). Rebuilding it without the
+            # policy changes the prompt tail and invalidates the backend's
+            # KV prefix cache for the whole conversation.
+            include_tool_defs = not send_tools_api
+            reentry_messages = [{'role': 'system', 'content': build_agentic_wire_prompt(
+                host.ctx, host.tool_registry, include_tool_defs=include_tool_defs)}]
             if len(host.messages) > 1:
                 reentry_messages.extend(host.messages[1:])
             sync_kwargs = dict(get_inference_params(host.ctx.model))
@@ -23058,6 +23060,40 @@ class ReActState:
         self.empty_nudges = 0
 
 
+def build_agentic_wire_prompt(ctx: object, tool_registry: object,
+                              include_tool_defs: bool = True) -> str:
+    """Build the agentic system prompt sent on the wire, Path access included.
+
+    Single definition for every agentic request path (step, final stream
+    fallback, streaming reentry, native-tools fallback): a prompt that differs
+    even at the tail invalidates the backend's KV prefix cache for the whole
+    conversation (Strata/NemoChonk resets to zero when no checkpoint matches,
+    re-prefilling 200K+ tokens). The Path policy is the positive half only —
+    the ask/denied detail and the grant command live behind `path_policy`.
+
+    Args:
+        ctx: CommandContext (or test double with model/plan/ACL/preset fields).
+        tool_registry: Registry providing `get_system_prompt_block()`.
+        include_tool_defs: True for inline-tool models, False for native tools.
+
+    Returns:
+        The system prompt content to send as the first message.
+    """
+    tool_defs_block = (
+        tool_registry.get_system_prompt_block() if include_tool_defs else "")
+    content = agentic_system_prompt(
+        ctx, tool_defs_block, include_tool_defs=include_tool_defs)
+    policy = _acl_policy_block(
+        getattr(ctx, "path_acl", None),
+        plan_strict=strict_path_confinement(ctx),
+        detail="allowed",
+        executor_mode=getattr(ctx, "executor_mode", "host"),
+        scratch_writes=scratch_writes_allowed(ctx))
+    if policy:
+        content += "\n\n## Path access\n" + policy
+    return content
+
+
 class AgenticRunner:
     """Agentic step execution: prompt, model call, timeout recovery."""
 
@@ -23191,21 +23227,8 @@ class AgenticRunner:
             (system content, native tools array or None, send_tools_api flag).
         """
         include_tool_defs = get_tool_format(self.ctx.model) != "openai"
-        tool_defs_block = self.tool_registry.get_system_prompt_block() if include_tool_defs else ""
-        content = agentic_system_prompt(
-            self.ctx, tool_defs_block, include_tool_defs=include_tool_defs)
-        # Path policy up front, positive half only: the allowed roots (plus this
-        # session's grants) are what the model actually needs to plan. The
-        # ask/denied detail and the grant command live behind the `path_policy`
-        # tool, so a denial can stay one line.
-        policy = _acl_policy_block(
-            getattr(self.ctx, "path_acl", None),
-            plan_strict=strict_path_confinement(self.ctx),
-            detail="allowed",
-            executor_mode=getattr(self.ctx, "executor_mode", "host"),
-            scratch_writes=scratch_writes_allowed(self.ctx))
-        if policy:
-            content += "\n\n## Path access\n" + policy
+        content = build_agentic_wire_prompt(
+            self.ctx, self.tool_registry, include_tool_defs=include_tool_defs)
         tools = None if include_tool_defs else self.tool_registry.openai_tools_spec()
         return content, tools, not include_tool_defs
 
@@ -23926,9 +23949,8 @@ class AgenticRunner:
 
         if state.send_tools_api and check_tools_error(response):
             state.send_tools_api = False
-            tool_defs_block = self.tool_registry.get_system_prompt_block()
-            state.messages[0] = {'role': 'system', 'content': agentic_system_prompt(
-                host.ctx, tool_defs_block, include_tool_defs=True)}
+            state.messages[0] = {'role': 'system', 'content': build_agentic_wire_prompt(
+                host.ctx, self.tool_registry, include_tool_defs=True)}
             print(colorize("\n[WARNING] Model does not support native tools API. Falling back to inline tool definitions.", 'warning'), file=sys.stderr)
             return "tools"
         return "ok"
