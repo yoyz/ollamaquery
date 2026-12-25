@@ -1475,6 +1475,56 @@ class TestHy4Profile(unittest.TestCase):
             self.assertNotIn(key, payload)
 
 
+class TestNemoChonkProfile(unittest.TestCase):
+    """NemoChonk must leave sampling to Strata (model card min_p=0.005).
+
+    Unregistered, the agentic path falls back to DEFAULT_INFERENCE_PARAMS and
+    sends min_p=0.0. The NemoChonk engine then skips its min_p candidate
+    pre-filter and sorts the whole vocabulary on every speculative row instead
+    of the few survivors, cutting decode from ~35 t/s to ~15 t/s. Chat sends
+    no sampling at all and stays fast because Strata applies the model card
+    (temperature 1.0, top_p 1.0, min_p 0.005, top_k off) only when the request
+    names no sampling field.
+    """
+
+    def setUp(self):
+        self.ctx = m.CommandContext()
+        self._saved = (self.ctx.backend, self.ctx.base_url, self.ctx.model,
+                       self.ctx.agentic_mode, self.ctx.context_window_size,
+                       self.ctx.max_output_tokens)
+        self.ctx.backend = 'strata'
+        self.ctx.base_url = 'http://127.0.0.1:1'
+        self.ctx.model = 'nemochonk-nano-95b-a7b-ud-q4_k_xl'
+        self.ctx.agentic_mode = True
+        self.ctx.context_window_size = 1048576
+        self.ctx.max_output_tokens = m.DEFAULT_MAX_OUTPUT_TOKENS
+        self.loop = m.ChatLoop(self.ctx)
+
+    def tearDown(self):
+        (self.ctx.backend, self.ctx.base_url, self.ctx.model,
+         self.ctx.agentic_mode, self.ctx.context_window_size,
+         self.ctx.max_output_tokens) = self._saved
+
+    def test_no_sampling_override(self):
+        for alias in ('nemochonk-nano-95b-a7b',
+                      'nemochonk-nano-95b-a7b-ud-q4_k_xl',
+                      'NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf'):
+            self.assertEqual(m.get_inference_params(alias), {}, alias)
+
+    def test_strata_payload_carries_no_sampling(self):
+        params = m.get_inference_params(self.ctx.model)
+        payload = m.RequestBuilder(self.ctx).build_request_payload(
+            [{'role': 'user', 'content': 'hi'}], self.ctx.model,
+            self.ctx.backend, stream_enabled=True, **params)
+        for key in ('temperature', 'top_p', 'top_k', 'min_p',
+                    'presence_penalty', 'repeat_penalty'):
+            self.assertNotIn(key, payload)
+
+    def test_nemotron_family_keeps_its_profile(self):
+        self.assertEqual(m.get_inference_params('nemotron-cascade-2:30b')['temperature'], 0.6)
+        self.assertEqual(m.get_inference_params('nvidia-nemotron-3-nano-4b')['temperature'], 0.6)
+
+
 class TestQwen4Profile(unittest.TestCase):
     """Qwen4 must use native tools and its own reasoning profile.
 

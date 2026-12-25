@@ -11,6 +11,7 @@ This document consolidates all model-specific tuning parameters used across olla
   - [GLM-4.7](#glm-47)
   - [Qwen3.5](#qwen35)
   - [Qwen3 8B](#qwen3-8b)
+  - [NemoChonk](#nemochonk-nano-95b-a7b)
   - [Nemotron-Cascade](#nemotron-cascade)
   - [Nemotron (generic)](#nemotron-generic)
   - [GPT-OSS](#gpt-oss)
@@ -26,20 +27,21 @@ This document consolidates all model-specific tuning parameters used across olla
 
 Defined in `MODEL_INFERENCE_PARAMS_REGISTRY` (`ollamaquery2.py:1088`). Keys are model name substrings matched case-insensitively. The first matching key wins (order matters — more specific keys like `"nemotron-cascade"` should appear before generic ones like `"nemotron"`).
 
-| Key                | temperature | top_p | top_k | min_p | presence_penalty | repeat_penalty | Use Case                   | Source                     |
-|--------------------|-------------|-------|-------|-------|------------------|----------------|----------------------------|----------------------------|
-| `nemotron-cascade` | 0.6         | 0.95  | 40    | 0.0   | 0.0              | 1.0            | Tool calling / coding      | Nemotron-Cascade-2-30B     |
-| `glm-4.7`          | 0.7         | 1.0   | —     | 0.01  | 0.0              | 1.0            | Tool calling               | Medium guide + Gemini 3.5  |
-| `(none: glm-5)`    | —           | —     | —     | —     | —                | —              | MaaS `glm-53-flash` uses the defaults | An inherited glm-4.7 profile stalled `/agentic` on the gateway |
-| `qwen4`            | 1.0         | 0.95  | 20    | 0.0   | 0.0              | 1.0            | Reasoning / agentic        | Strata `/props` Qwen4      |
-| `qwen3.8`          | 1.0         | 0.95  | 20    | 0.0   | 0.0              | 1.0            | Reasoning / agentic        | GGUF `general.sampling.*`  |
-| `qwen3.6`          | 0.6         | 0.95  | 20    | 0.0   | 0.0              | 1.0            | Precise coding / tool call | HF Qwen3.6 best practices  |
-| `qwen3.5`          | 0.5         | 0.9   | 20    | 0.0   | 0.0              | 1.0            | Precise coding / tool call | Qwen3.5-9B + Gemini 3.5    |
-| `qwen3`            | 0.5         | 0.9   | 20    | 0.0   | 0.0              | 1.0            | Agentic tool calling       | Qwen3-8B + Gemini 3.5      |
-| `nemotron`         | 0.6         | 0.95  | 40    | 0.0   | 0.0              | 1.0            | Tool calling               | Nemotron-3-Nano            |
-| `granite4`         | 0.7         | 0.9   | 40    | 0.0   | 0.0              | 1.0            | Tool calling (native API)  | Granite-4.1-8B + Ollama    |
-| `gpt-oss`          | 0.7         | 1.0   | —     | 0.0   | 0.0              | 1.0            | Agentic / tool calling     | Gemini 3.5 agentic profile |
-| `(default)`        | 0.7         | 0.9   | 40    | 0.0   | 0.0              | 1.0            | Conservative fallback      | `ollamaquery2.py:1131`     |
+| Key                | temperature | top_p | top_k | min_p | presence_penalty | repeat_penalty | Use Case                                                            | Source                                                         |
+| ------------------ | ----------- | ----- | ----- | ----- | ---------------- | -------------- | ------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `nemochonk`        | —           | —     | —     | —     | —                | —              | No sampling sent; Strata card (1.0 / 1.0 / min_p 0.005 / top_k off) | NemoChonk-Nano-95B-A7B card                                    |
+| `nemotron-cascade` | 0.6         | 0.95  | 40    | 0.0   | 0.0              | 1.0            | Tool calling / coding                                               | Nemotron-Cascade-2-30B                                         |
+| `glm-4.7`          | 0.7         | 1.0   | —     | 0.01  | 0.0              | 1.0            | Tool calling                                                        | Medium guide + Gemini 3.5                                      |
+| `(none: glm-5)`    | —           | —     | —     | —     | —                | —              | MaaS `glm-53-flash` uses the defaults                               | An inherited glm-4.7 profile stalled `/agentic` on the gateway |
+| `qwen4`            | 1.0         | 0.95  | 20    | 0.0   | 0.0              | 1.0            | Reasoning / agentic                                                 | Strata `/props` Qwen4                                          |
+| `qwen3.8`          | 1.0         | 0.95  | 20    | 0.0   | 0.0              | 1.0            | Reasoning / agentic                                                 | GGUF `general.sampling.*`                                      |
+| `qwen3.6`          | 0.6         | 0.95  | 20    | 0.0   | 0.0              | 1.0            | Precise coding / tool call                                          | HF Qwen3.6 best practices                                      |
+| `qwen3.5`          | 0.5         | 0.9   | 20    | 0.0   | 0.0              | 1.0            | Precise coding / tool call                                          | Qwen3.5-9B + Gemini 3.5                                        |
+| `qwen3`            | 0.5         | 0.9   | 20    | 0.0   | 0.0              | 1.0            | Agentic tool calling                                                | Qwen3-8B + Gemini 3.5                                          |
+| `nemotron`         | 0.6         | 0.95  | 40    | 0.0   | 0.0              | 1.0            | Tool calling                                                        | Nemotron-3-Nano                                                |
+| `granite4`         | 0.7         | 0.9   | 40    | 0.0   | 0.0              | 1.0            | Tool calling (native API)                                           | Granite-4.1-8B + Ollama                                        |
+| `gpt-oss`          | 0.7         | 1.0   | —     | 0.0   | 0.0              | 1.0            | Agentic / tool calling                                              | Gemini 3.5 agentic profile                                     |
+| `(default)`        | 0.7         | 0.9   | 40    | 0.0   | 0.0              | 1.0            | Conservative fallback                                               | `ollamaquery2.py:1131`                                         |
 
 ### Prompt Style Registry
 
@@ -260,6 +262,19 @@ Empirical benchmarks from the 6-test suite in `tests/test_agentic.py::TestAgenti
 3. **Graceful handling of unexpected results** — Unlike qwen3 (which tried to start listeners) or glm-4.7 (which used netstat), deepseek-r1 simply accepted the port CLOSED result and explained it.
 4. **5/6 tests passed** — Same as qwen3:8b. Web server test fails due to single-tool-per-step limitation.
 5. **Reasoning overhead is significant** — Multi-step pipelines require multiple rounds of reasoning (each 20-60s), adding 2-5x overhead compared to non-reasoning models.
+
+### NemoChonk (Nano 95B A7B)
+
+**Source:** Strata `strata-nemochonk` engine / NemoChonk-Nano-95B-A7B model card.
+
+**Registered Key:** `nemochonk`
+
+Sends no sampling fields (empty profile, like `hy4`): Strata applies the model
+card — temperature 1.0, top_p 1.0, min_p 0.005, top_k off. Falling back to the
+generic defaults sends `min_p=0.0`, which disables the engine's min_p
+pre-filter and makes it sort the whole vocabulary on every speculative row
+(~20 ms instead of <1 ms per row), roughly halving decode speed under
+`/agentic` (from ~35 to ~15 t/s) while chat stays fast.
 
 ### Nemotron-Cascade
 

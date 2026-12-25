@@ -4719,6 +4719,15 @@ MODEL_INFERENCE_PARAMS_REGISTRY = {
     # carries none; the generic 0.7 / 0.9 / top_k 40 profile over-constrained
     # this checkpoint and correlated with repeated `:opensource` closing tags.
     "hy4": {},
+    # NemoChonk-Nano-95B-A7B (Strata native `strata-nemochonk` engine): send
+    # no sampling fields, like hy4, so Strata applies the model card
+    # (temperature 1.0, top_p 1.0, min_p 0.005, top_k off) — exactly what chat
+    # gets. The generic fallback sends min_p=0.0, which makes the engine's
+    # nc_sampling_dist() skip its min_p pre-filter and std::sort the whole
+    # 131k vocabulary on every speculative row (~20 ms vs <1 ms per row),
+    # halving agentic decode speed (~35 -> ~15 t/s) while chat stays fast.
+    # Never give this family a profile with min_p=0.0.
+    "nemochonk": {},
     # No "glm-5" entry on purpose. One was added (inherited from the validated
     # glm-4.7-Flash profile, never measured on 5.3) because the family was
     # thought to overthink on the generic defaults — but on the MaaS gateway
